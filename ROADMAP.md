@@ -34,7 +34,8 @@ evidence becomes available.
 - [x] EVAL-04 · Sample four-column comparisons on CPU from existing and new runs.
 - [x] EVAL-05 · Save both raw patch grids before interpolation and smoothing.
 - [x] EVAL-06 · Map mean, population standard deviation and maximum frequency by patch for both methods. Exclude unobserved JEPA positions.
-- [ ] EXP-04 · Next, measure spatial bias on the bottom and right ViT borders. Compare raw patch scores with interior locations for both methods at a fixed checkpoint, split and mask plan. Account for JEPA coverage and distinguish uncovered patches from low errors. Establish the baseline before testing any correction.
+- [x] EVAL-07 · Rebuild paired maps on CPU with configurable border suppression before interpolation and compare AUROC and AP at both levels.
+- [ ] EXP-05 · Measure spatial bias on the bottom and right ViT borders. Compare width 0 with width 1 on the bottom and right, then on all sides. Keep the same checkpoint, test slices, masks, ROI and smoothing. Check JEPA coverage and inspect lesions near the edges.
 
 ## P1 · Measurement and data
 

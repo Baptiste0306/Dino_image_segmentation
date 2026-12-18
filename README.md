@@ -434,7 +434,36 @@ New archives also contain `grid_K-Means` and `grid_JEPA` before interpolation
 and smoothing (14 × 14 by default). Read them with
 `SavedScores(output_dir)[i].grids` from `src.evaluation.scores`.
 Older archives return an empty grid dictionary. Smoothed maps cannot
-recover the original grids exactly. No border correction is applied.
+recover the original grids exactly. The grids always retain the original
+aggregated scores, even when border suppression is enabled.
+
+### Border ablation on CPU
+
+In `evaluation.postprocessing`, `zero_border_patches: 0` preserves the
+original protocol. A width of 1 zeros the outermost patch layer after
+aggregation and before both interpolation steps and Gaussian smoothing.
+`border_mode: all` applies to all four sides. `bottom_right` applies only
+to the final rows and columns. The width must leave at least one patch.
+The evaluation ROI and ground truth stay fixed, including lesions at the
+edges. Smoothing may spread nonzero scores back into the border.
+
+For existing grid exports, run notebook steps 1–4 in CPU mode and then 11.
+The comparison works even if the original run used border suppression.
+
+```python
+from src.evaluation.borders import compare_borders
+
+rows, figure = compare_borders(output_dir, zero_border_patches=1, border_mode="bottom_right")
+display(figure)
+```
+
+Both variants are reconstructed from the same raw grids and saved crop
+coordinates. Before always uses width 0. Each method and variant uses its
+own global test extrema for AUROC and AP. The paired heatmaps share a
+color scale within each method. Change `n` or `seed` to select other examples.
+The comparison reads each archive once and uses temporary local disk
+(17 bytes per ROI pixel) for four score vectors and the truth. It returns
+the table and figure in memory and leaves the evaluation directory untouched.
 
 ### Patch statistics
 

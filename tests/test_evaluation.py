@@ -14,6 +14,7 @@ from transformers import DINOv3ViTConfig, DINOv3ViTModel
 from src.baselines.kmeans import KMeansAnomalyDetector
 from src.config import Config, load_config
 from src.data.dataset import build_dataloaders
+from src.evaluation.borders import compare_borders
 from src.evaluation.data import test_dataset as read_test
 from src.evaluation.scores import SavedScores, normalize
 from src.evaluation.evaluate import _save_scores, evaluate, evaluate_saved
@@ -80,6 +81,66 @@ def test_masks_and_errors() -> None:
         for i in range(2):
             single = model.score(images[i:i+1], full[i:i+1], encoder, predictor)
             torch.testing.assert_close(result[i], single[0])
+
+
+@pytest.mark.parametrize("mode,width", [("all", 0), ("all", 1), ("bottom_right", 1), ("bottom_right", 2)])
+def test_border_before_restoration(mode: str, width: int) -> None:
+    post = load_config().evaluation.postprocessing
+    raw = torch.arange(1, 26, dtype=torch.float32).reshape(5, 5)
+    original = raw.clone()
+    expected = raw.clone()
+    if width:
+        expected[5-width:, :] = 0
+        expected[:, 5-width:] = 0
+        if mode == "all":
+            expected[:width, :] = 0
+            expected[:, :width] = 0
+    roi = np.ones((21, 28), dtype=bool)
+    box = (2, 1, 26, 19)
+    baseline = restore_map(expected, box, roi, post, 32)
+    corrected = post.model_copy(update={"zero_border_patches": width, "border_mode": mode})
+    np.testing.assert_array_equal(restore_map(raw, box, roi, corrected, 32), baseline)
+    torch.testing.assert_close(raw, original)
+
+
+def test_border_config() -> None:
+    data = load_config().model_dump()
+    post = data["evaluation"]["postprocessing"]
+    del post["border_mode"], post["zero_border_patches"]
+    assert Config.model_validate(data).evaluation.postprocessing.zero_border_patches == 0
+    for mode, width in [("all", -1), ("all", 7), ("bottom_right", 14), ("left", 1)]:
+        post.update(border_mode=mode, zero_border_patches=width)
+        with pytest.raises(ValidationError):
+            Config.model_validate(data)
+
+
+def test_cpu_border_ablation(tmp_path: Path) -> None:
+    """A normal slice has a border peak larger than the central tumor score."""
+    config = load_config()
+    config.evaluation.postprocessing.gaussian_sigma = 0
+    (tmp_path / "evaluation_config.yaml").write_text(yaml.safe_dump(config.model_dump()))
+    (tmp_path / "normalization.json").write_text("{}")
+    folder = tmp_path / "anomaly_maps"
+    folder.mkdir()
+    records = []
+    for label in (0, 1):
+        image = np.zeros((14, 14), dtype=np.float32)
+        mask = image.astype(bool)
+        grid = image.copy()
+        if label:
+            mask[6, 6] = True
+            grid[6, 6] = 1
+        else:
+            grid[-1, -1] = 10
+        records.append(dict(name=str(label), label=label, file=f"{label}.npz", box=[0, 0, 14, 14]))
+        np.savez(folder / f"{label}.npz", mask=mask, roi=np.ones_like(mask), original=image,
+                 **{"grid_JEPA": grid, "grid_K-Means": grid * 2})
+    (tmp_path / "scores_manifest.json").write_text(json.dumps(records))
+    rows, fig = compare_borders(tmp_path, 1, "bottom_right")
+    assert [row["image_auroc"] for row in rows] == [0, 1, 0, 1]
+    assert [row["pixel_ap"] for row in rows] == [.5, 1, .5, 1]
+    assert fig.axes[2].images[0].get_array().max() > 0
+    assert fig.axes[3].images[0].get_array().max() == 0
 
 
 def test_restore() -> None:
@@ -285,6 +346,14 @@ def test_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for key, values in load_patch_statistics(output).items():
         np.testing.assert_equal(values, cached[key])
     before = (output / "metrics.json").read_bytes()
+    original_files = {p: p.read_bytes() for p in (output / "anomaly_maps").glob("*.npz")}
+    rows, fig = compare_borders(output, 1, "bottom_right", n=2)
+    assert len(rows) == 4 and len(fig.axes) == 12
+    for row in rows:
+        if row["variant"] == "Before":
+            for key in ("pixel_auroc", "image_auroc", "pixel_ap", "image_ap"):
+                assert row[key] == pytest.approx(results[row["method"]][key])
+    assert all(path.read_bytes() == content for path, content in original_files.items())
     with pytest.raises(FileExistsError):
         evaluate_saved(output, output)
     with pytest.raises(FileExistsError):
@@ -296,6 +365,8 @@ def test_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         np.savez_compressed(path, **old)
     (output / "thresholds.json").write_text("{}")
     assert load_patch_statistics(output) == {}
+    with pytest.raises(ValueError, match="Missing raw patch grids"):
+        compare_borders(output)
     assert evaluate_saved(output, tmp_path / "replay") == results
     assert not (tmp_path / "replay" / "patch_statistics.npz").exists()
     assert before == (output / "metrics.json").read_bytes()

@@ -70,6 +70,8 @@ evaluation:
     distance: l2
     aggregation: mean
   postprocessing:
+    zero_border_patches: 0
+    border_mode: all
     interpolation: bilinear
     gaussian_sigma: 4.0
     exclude_background: false

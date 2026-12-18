@@ -113,10 +113,21 @@ class JEPASettings(Settings):
     aggregation: Literal["mean"]
 
 
+BorderMode = Literal["all", "bottom_right"]
+
+
 class Postprocessing(Settings):
+    zero_border_patches: NonNegativeInt = 0
+    border_mode: BorderMode = "all"
     interpolation: Literal["bilinear"]
     gaussian_sigma: NonNegativeFloat
     exclude_background: StrictBool
+
+    def check_border(self, side: int) -> None:
+        """Retain at least one patch along each axis."""
+        edges = 2 if self.border_mode == "all" else 1
+        if edges * self.zero_border_patches >= side:
+            raise ValueError("zero_border_patches would remove the entire grid")
 
 
 class Evaluation(Settings):
@@ -166,6 +177,7 @@ class Config(Settings):
         mask, pred = self.mask, self.predictor
         if self.data.crop_size % mask.patch_size or self.grid_size < 2:
             raise ValueError("crop_size must contain at least two whole patches per side")
+        self.evaluation.postprocessing.check_border(self.grid_size)
         if mask.enc_min_keep >= (self.grid_size - 1) ** 2:
             raise ValueError("enc_min_keep leaves no valid context")
         for low, high in (self.data.crop_scale, mask.enc_mask_scale, mask.pred_mask_scale):

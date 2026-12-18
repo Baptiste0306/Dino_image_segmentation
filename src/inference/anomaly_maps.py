@@ -17,8 +17,18 @@ def restore_map(
     scores: Tensor, box: tuple[int, int, int, int], roi: np.ndarray, config: Postprocessing,
     model_size: int,
 ) -> np.ndarray:
-    """Undo the deterministic crop, smooth in original pixels and exclude background."""
+    """Optionally clear patch borders, then resize, restore the crop and smooth."""
     left, top, right, bottom = box
+    width = config.zero_border_patches
+    if width:
+        config.check_border(min(scores.shape))
+        # Keep the aggregated scores intact for future CPU comparisons.
+        scores = scores.clone()
+        scores[-width:, :] = 0
+        scores[:, -width:] = 0
+        if config.border_mode == "all":
+            scores[:width, :] = 0
+            scores[:, :width] = 0
     grid = scores[None, None]
     grid = interpolate(grid, size=(model_size, model_size), mode=config.interpolation, align_corners=False)
     crop = interpolate(
