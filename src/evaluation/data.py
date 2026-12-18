@@ -28,7 +28,7 @@ class Slice:
 def training_paths(
     config: Config, data_dir: str | Path, digest: str
 ) -> tuple[list[Path], list[Path]]:
-    """Reconstruct and verify the split before fitting or calibration."""
+    """Reconstruct and verify the split before fitting K-Means."""
     train, val = build_dataloaders(config, data_dir)
     if _split_digest(train, val) != digest:
         raise ValueError("Training/validation split differs from the checkpoint")

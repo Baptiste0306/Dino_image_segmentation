@@ -1,6 +1,7 @@
 import hashlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -15,9 +16,9 @@ from src.config import Config, load_config
 from src.data.dataset import build_dataloaders
 from src.evaluation.data import test_dataset as read_test
 from src.evaluation.scores import SavedScores, normalize
-from src.evaluation.explore import Explorer, counts
-from src.evaluation.evaluate import Comparison, complete_calibration, evaluate, evaluate_saved
-from src.evaluation.metrics import calibrate, ranking, segmentation
+from src.evaluation.evaluate import _save_scores, evaluate, evaluate_saved
+from src.evaluation.metrics import load_patch_statistics, patch_summary, ranking
+from src.evaluation.visualization import random_slices
 from src.inference.anomaly_maps import foreground, restore_map
 from src.inference.jepa import JEPAInference, make_masks
 from src.training.train import _split_digest, build_models
@@ -28,7 +29,9 @@ def test_evaluation_config() -> None:
     snapshot = load_config().model_dump()
     snapshot["evaluation"] = {"save_anomaly_maps": False}
     assert Config.model_validate(snapshot).evaluation == load_config().evaluation
-    data["evaluation"]["calibration"]["threshold_quantile"] = 1.1
+    data["evaluation"].update(calibration={"source": "train_validation"}, exploration={"pixel_threshold": 0.5})
+    assert Config.model_validate(data).evaluation == load_config().evaluation
+    data["evaluation"]["batch_size"] = 0
     with pytest.raises(ValidationError):
         Config.model_validate(data)
 
@@ -102,6 +105,52 @@ def test_scaling() -> None:
     assert not normalize(np.ones(2), {"min": 1., "max": 1.}).any()
 
 
+def test_global_test_scaling(tmp_path: Path) -> None:
+    """Extrema span batches but never methods or saved healthy distributions."""
+    raw = [
+        {"K-Means": np.array([[2., 4.]]), "JEPA": np.array([[130., 140.]])},
+        {"K-Means": np.array([[6., 10.]]), "JEPA": np.array([[100., 120.]])},
+    ]
+    mask = np.zeros((1, 2), dtype=bool)
+    test = [
+        SimpleNamespace(name=str(i), label=i, original=mask, mask=mask, box=(0, 0, 2, 1),
+                        roi=~mask, maps=maps, grids={})
+        for i, maps in enumerate(raw)
+    ]
+    for split in ("train", "validation"):
+        for method in raw[0]:
+            np.save(tmp_path / f"{split}_{method}.npy", [-1000., 1000.])
+    # Each batch already contains its synthetic model output.
+    run = SimpleNamespace(settings=SimpleNamespace(batch_size=1), maps=lambda batch: batch)
+    _save_scores(run, test, tmp_path)
+    saved = SavedScores(tmp_path)
+    assert saved.limits == {"K-Means": {"min": 2, "max": 10}, "JEPA": {"min": 100, "max": 140}}
+    for i, item in enumerate(saved):
+        for method in raw[i]:
+            np.testing.assert_array_equal(item.maps[method], raw[i][method])
+    first = saved[0]
+    np.testing.assert_allclose(normalize(first.maps["K-Means"], saved.limits["K-Means"]), [[0., .25]])
+    np.testing.assert_allclose(normalize(first.maps["JEPA"], saved.limits["JEPA"]), [[.75, 1.]])
+    np.testing.assert_array_equal(first.maps["JEPA"], raw[0]["JEPA"])
+
+
+def test_patch_statistics() -> None:
+    """Ignore uncovered JEPA positions and split a tied maximum fairly."""
+    coverage = np.array([[0, 2], [1, 4]])
+    grids = [
+        {"JEPA": np.array([[0., 4.], [4., 1.]]), "K-Means": np.array([[8., 1.], [0., 1.]])},
+        {"JEPA": np.array([[0., 2.], [6., 1.]]), "K-Means": np.array([[4., 1.], [2., 3.]])},
+    ]
+    stats = patch_summary(grids, coverage)
+    np.testing.assert_allclose(stats["JEPA_mean"], [[np.nan, 3], [5, 1]])
+    np.testing.assert_allclose(stats["JEPA_std"], [[np.nan, 1], [1, 0]])
+    np.testing.assert_allclose(stats["JEPA_argmax_frequency"], [[np.nan, .25], [.75, 0]])
+    np.testing.assert_allclose(stats["K-Means_argmax_frequency"], [[1, 0], [0, 0]])
+    assert stats["K-Means_mean"][0, 0] == 6
+    with pytest.raises(ValueError, match="Incomplete"):
+        patch_summary([grids[0], {}], coverage)
+
+
 def test_metrics() -> None:
     truth = np.array([False, True, False, True])
     scores = np.array([0., 0.6, 0.5, 0.9])
@@ -111,12 +160,28 @@ def test_metrics() -> None:
     metrics, _ = ranking(truth, scores, truth, scores)
     assert metrics["pixel_auroc"] == 0.75
     assert metrics["pixel_ap"] == pytest.approx(5 / 6)
-    assert metrics["oracle_test_dice"] == pytest.approx(0.8)
-    assert segmentation(truth, scores > 0.6)["dice"] == 0.5
-    assert segmentation(~truth | truth, truth)["recall"] == 0.5
-    empty = np.zeros(2, dtype=bool)
-    assert segmentation(empty, empty)["dice"] == 1
-    assert calibrate(np.arange(101), load_config().evaluation.calibration)[0.99] == 99
+    assert metrics["image_auroc"] == 0.75
+    assert metrics["image_ap"] == pytest.approx(5 / 6)
+    assert set(metrics) == {"pixel_auroc", "image_auroc", "pixel_ap", "image_ap"}
+
+
+def test_random_slices(tmp_path: Path) -> None:
+    """Old scores work without grids, a config, calibration or reading unselected files."""
+    folder = tmp_path / "anomaly_maps"
+    folder.mkdir()
+    records = [{"name": str(i), "file": f"{i}.npz", "label": 0} for i in range(3)]
+    (tmp_path / "scores_manifest.json").write_text(json.dumps(records))
+    limits = {name: {"min": 0, "max": 8} for name in ("K-Means", "JEPA")}
+    (tmp_path / "normalization.json").write_text(json.dumps(limits))
+    image = np.full((2, 2), 4, dtype=np.float32)
+    np.savez(folder / "1.npz", original=image, mask=image == 0, roi=image > 0,
+             **{"K-Means": image, "JEPA": image / 2})
+    assert SavedScores(tmp_path)[1].grids == {}
+    fig = random_slices(tmp_path, n=1, seed=0)
+    assert len(fig.axes) == 4 and fig.axes[0].get_xlabel() == "1"
+    for ax, expected in zip(fig.axes[2:], [0.5, 0.25]):
+        np.testing.assert_allclose(ax.images[0].get_array(), expected)
+        assert ax.images[0].get_clim() == (0, 1)
 
 
 def test_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -174,62 +239,66 @@ def test_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         "predictor": predictor.state_dict(),
     }, tmp_path / "best_checkpoint.pt")
 
-    # A missing annotation must stop testing but cannot prevent calibration.
+    # A failed run can still reuse the fitted centroids.
     annotation.unlink()
     with pytest.raises(FileNotFoundError):
         evaluate(tmp_path, tmp_path)
     output = tmp_path / "evaluation"
-    cutoffs = json.loads((output / "thresholds.json").read_text())
     Image.fromarray(mask).save(annotation)
     Image.new("L", (45, 28), 255).save(test.paths[0])
     def refuse_refit(*args):
         pytest.fail("A valid centroid cache should be reused")
     monkeypatch.setattr(KMeansAnomalyDetector, "fit", refuse_refit)
     results = evaluate(tmp_path, tmp_path)
-    assert json.loads((output / "thresholds.json").read_text()) == cutoffs
     assert set(results) == {"JEPA", "K-Means"}
-    for method in results:
-        assert results[method]["threshold"] == cutoffs[method]["0.99"]
-    assert len(list((output / "figures").glob("*.png"))) == 7
-    assert len(list((output / "anomaly_maps").glob("*.npz"))) == 2
-    assert len(list(output.glob("*.csv"))) == 3
+    assert not (output / "thresholds.json").exists()
+    assert not list(output.glob("validation_*.npy")) and not list(output.glob("train_*.npy"))
+    assert {p.stem for p in (output / "figures").glob("*.png")} == {
+        "roc", "precision_recall", "score_distributions", "mask_coverage", "qualitative_comparison",
+        "patch_statistics",
+    }
+    assert len(list(output.glob("*.csv"))) == 2
     saved = SavedScores(output)
-    explorer = Explorer(saved)
+    assert len(saved) == 2
+    with np.load(output / "patch_statistics.npz") as stats:
+        assert len(stats.files) == 6
+        for method in saved.limits:
+            assert np.nansum(stats[f"{method}_argmax_frequency"]) == pytest.approx(1)
+            assert stats[f"{method}_mean"].shape == (cfg.grid_size, cfg.grid_size)
     for name in saved.limits:
         maps = [normalize(item.maps[name], saved.limits[name]) for item in saved]
         assert min(m.min() for m in maps) == pytest.approx(0)
         assert max(m.max() for m in maps) == pytest.approx(1)
-        maps = [item.maps[name] for item in saved]
-        pixels, images_cm = explorer.matrices(name, np.array([0.5, np.inf]), 10)
-        actual = np.concatenate([item.mask.flatten() for item in saved])
-        detected = np.concatenate([m.flatten() > 0.5 for m in maps])
-        assert counts(pixels[0])["Dice"] == segmentation(actual, detected)["dice"]
-        assert images_cm[0, :, 1].tolist() == [int((m > 0.5).sum() >= 10) for m in maps]
-        assert images_cm[1, :, 1].sum() == 0
+        assert set(results[name]) == {
+            "pixel_auroc", "image_auroc", "pixel_ap", "image_ap",
+            "fit_seconds", "seconds_per_image", "images_per_second", "peak_gpu_mib",
+        }
+        for item, record in zip(saved, saved.records):
+            grid = item.grids[name]
+            assert grid.shape == (cfg.grid_size, cfg.grid_size)
+            restored = restore_map(torch.from_numpy(grid), tuple(record["box"]), item.roi,
+                                   cfg.evaluation.postprocessing, cfg.data.crop_size)
+            np.testing.assert_array_equal(restored, item.maps[name])
+    np.testing.assert_allclose(saved[1].grids["JEPA"], batched[1].detach().numpy(), atol=1e-5)
+    cached = load_patch_statistics(output)
+    (output / "patch_statistics.npz").unlink()
+    for key, values in load_patch_statistics(output).items():
+        np.testing.assert_equal(values, cached[key])
     before = (output / "metrics.json").read_bytes()
     with pytest.raises(FileExistsError):
         evaluate_saved(output, output)
+    with pytest.raises(FileExistsError):
+        evaluate(tmp_path, tmp_path)
+    # Replay an old evaluation with no patch grids and unused threshold files.
+    for path in (output / "anomaly_maps").glob("*.npz"):
+        with np.load(path) as arrays:
+            old = {k: arrays[k] for k in arrays.files if not k.startswith("grid_")}
+        np.savez_compressed(path, **old)
+    (output / "thresholds.json").write_text("{}")
+    assert load_patch_statistics(output) == {}
     assert evaluate_saved(output, tmp_path / "replay") == results
+    assert not (tmp_path / "replay" / "patch_statistics.npz").exists()
     assert before == (output / "metrics.json").read_bytes()
-    # Simulate an existing run missing just the healthy JEPA training distribution.
-    path = output / "train_JEPA.npy"
-    expected = np.load(path)
-    path.unlink()
-    original = Comparison.maps
-    calls = []
-
-    def tracked(run, batch, methods):
-        calls.append(methods)
-        assert all(item.name in {p.name for p in run.train_paths} for item in batch)
-        return original(run, batch, methods)
-
-    monkeypatch.setattr(Comparison, "maps", tracked)
-    complete_calibration(output, tmp_path, tmp_path)
-    assert calls and set(calls) == {("JEPA",)}
-    np.testing.assert_array_equal(np.load(path), expected)
-    complete_calibration(output, tmp_path / "absent", tmp_path / "absent")
-    assert before == (output / "metrics.json").read_bytes()
-    assert json.loads((output / "thresholds.json").read_text()) == cutoffs
     Image.new("L", (40, 40), 100).save(tmp_path / "train/patient_9_flair.png")
     with pytest.raises(ValueError, match="split differs"):
         evaluate(tmp_path, tmp_path, output_dir=tmp_path / "other")

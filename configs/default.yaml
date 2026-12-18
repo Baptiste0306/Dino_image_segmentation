@@ -73,12 +73,4 @@ evaluation:
     interpolation: bilinear
     gaussian_sigma: 4.0
     exclude_background: false
-  exploration:
-    quantile_range: [0.90, 0.9999]
-    min_tumor_pixels: 1
-    curve_steps: 101
-  calibration:
-    source: train_validation
-    threshold_quantile: 0.99
-    sensitivity_quantiles: [0.95, 0.975, 0.99, 0.995, 0.999]
   num_visualizations: 10

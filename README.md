@@ -314,7 +314,7 @@ plt.show()
 
 ## Compare K-Means and JEPA
 
-**Primary endpoint: pooled pixel average precision (AP).** Does predicting
+**Primary endpoints are pixel AUROC and image AUROC.** Does predicting
 a patch from its context localize tumors better than measuring its distance
 to normal embedding clusters? A high error is an anomaly hypothesis, not a
 clinical diagnosis. A patient with a tumor can have slices without visible
@@ -350,9 +350,9 @@ based on test scores. If CUDA memory is limited, reduce
 
 The original training loaders reconstruct the split and its filename/order
 digest is compared with the checkpoint **before fitting**. The baseline
-uses only the training subset. Both cutoffs are written to `thresholds.json`
-before `evaluate()` opens the test folders. The optional notebook preflight
-checks filename pairs and image dimensions without computing predictions.
+uses only the normal training subset. A single validation batch is used
+for timing. No calibration distributions or segmentation thresholds are
+computed.
 
 The [MedIAnomaly loader](https://github.com/caiyu6666/MedIAnomaly/blob/main/reconstruction/dataloaders/dataload.py)
 pairs `test/tumor/*flair*.png` with `test/annotation/*seg*.png` by replacing
@@ -373,9 +373,9 @@ the same path. Do not mix data versions.
   There is no PCA, extra L2 normalization or background removal at fit time.
   Each patch receives its Euclidean distance to the closest centroid.
   `kmeans_centroids.npy` and `kmeans_cache.json` allow reuse for matching
-  settings, split and backbone. Remove both if image contents changed.
+  settings, split and backbone. Use a new folder if image contents changed.
 - **JEPA.** Inference follows [MADJEPA 61fa996](https://github.com/Sabina085/madjepa/blob/61fa996e87d9029cde242ae0835c52ce7446498f/src/inference/generate_predictions_random_boxes.py).
-  The same 30 seeds (0 through 29) apply to all validation and test images.
+  The same 30 seeds (0 through 29) apply to the benchmark batch and every test image.
   A single Torch draw determines area and aspect ratio using the checkpoint's
   training ranges. Python samples patch-aligned origins with inclusive final
   positions. The [context sampler](https://github.com/Sabina085/madjepa/blob/61fa996e87d9029cde242ae0835c52ce7446498f/src/utils/inference.py)
@@ -400,118 +400,80 @@ the same path. Do not mix data versions.
   black pixels. Never use annotations to define the ROI.
 - **Scale.** For continuous metrics each method uses its own test-wide
   `(score - min) / (max - min + 1e-8)` over all ROI pixels. A constant
-  distribution maps to zero. This retrospective scale is specific to the
-  test cohort. It never sets the segmentation operating points. Comparing
-  absolute results to BMAD requires matching the datasets and splits.
+  distribution maps to zero. Only test slices contribute to the extrema in
+  `normalization.json`. Training and validation scores are excluded.
+  Metrics and heatmaps use the same extrema, leaving the saved maps raw.
 
-### Metric conventions
+### Metrics and benchmarks
 
-Each method has its own raw 99th percentile over **healthy training and
-validation ROI pixels** after deterministic inference and smoothing.
-`evaluation.calibration.source` accepts `train`, `validation` and
-`train_validation` (default). Pooling weights each pixel equally, so the
-larger split contributes more. Only scores strictly above this threshold
-are positive. The 95th, 97.5th, 99th, 99.5th and 99.9th percentiles also
-give an operating-point sensitivity analysis. Tied scores can make realized
-false-positive rates differ. No test threshold is used for deployment.
-
-- Pixel AP (step integral), AUROC and segmentation counts pool all test ROI
-  pixels, including normal images. Dice is `2TP / (2TP + FP + FN)` on global
-  counts, not an average of slice Dice. Precision, recall and false-positive
-  rate use denominators TP+FP, TP+FN and FP+TN. Undefined ratios return zero.
-  Two empty masks have Dice one. False positives on a normal slice lower
-  global Dice. Ranking requires both classes.
-- `oracle_test_dice` is the maximum pooled Dice along the test PR curve.
-  This retrospective upper bound never changes thresholds, masks or weights.
-- Image AP and AUROC use each slice's maximum ROI score and its folder
-  label. Pixel and image ranking metrics are independent of calibration.
-- Exact pooled ranking requires RAM proportional to test foreground pixels.
-  Lowering batch size controls model memory, not the final ranking arrays.
-- Timing uses the first validation batch with one warmup and three measured
-  repeats per method, synchronized on CUDA. It includes transfer, full
-  DINOv3 extraction, method-specific computation and map restoration. Disk
-  reads, image transforms, metrics and plotting are excluded. Peak CUDA
-  allocation includes resident models. K-Means fit time includes embedding
-  extraction and uses the original fit duration on cache hits.
+- Pixel AUROC pools all test ROI pixels, including normal slices. Image
+  AUROC uses each slice's maximum ROI score and its image label. Both
+  levels require positive and negative examples.
+- Pixel AP and image AP are secondary endpoints. AP uses the step integral
+  of precision over recall. All four metrics use the continuous normalized
+  scores. Only the plotted curves are thinned.
+- Each standalone benchmark uses the first validation batch with one warmup
+  and three timed passes, CUDA synchronization and peak allocated GPU MiB
+  when available. Timings include the encoder, transfer and map restoration.
+  The combined test pass shares the full encoder between methods.
 
 ### Saved results
 
-`benchmark.csv` contains one row per method. `metrics.json`
-contains the same values. `per_image_metrics.csv` records slice labels,
-scores and segmentation errors. `sensitivity_analysis.csv` lists results at
-each calibrated quantile. `evaluation_config.yaml` and `run.json` identify
-the settings, checkpoint and split. Per-image scores and operating thresholds
-are stored in raw units. AP and AUROC use normalized scores. Pixel and
-image classification reports in the notebook are exploratory.
+`metrics.json` and `benchmark.csv` compare both methods, including K-Means
+fit time, latency and throughput. `per_image_metrics.csv` stores raw maxima.
+The figures include pixel ROC, precision-recall, class score distributions,
+JEPA coverage and a reproducible four-column sample.
+Keep `evaluation_config.yaml`, `run.json`, `timing.json`, `coverage.npy`,
+`normalization.json` and `scores_manifest.json` with `anomaly_maps/*.npz`.
+The manifest records slice IDs, dimensions, labels and crop coordinates.
+Each archive stores the original MRI, annotation, ROI and both raw
+postprocessed maps. Keep the files private and clear notebook outputs
+before sharing.
 
-### CPU replay and exploration
+New archives also contain `grid_K-Means` and `grid_JEPA` before interpolation
+and smoothing (14 × 14 by default). Read them with
+`SavedScores(output_dir)[i].grids` from `src.evaluation.scores`.
+Older archives return an empty grid dictionary. Smoothed maps cannot
+recover the original grids exactly. No border correction is applied.
 
-Every evaluation saves `anomaly_maps/*.npz` with both raw postprocessed
-maps, the original slice, binary truth and ROI. `scores_manifest.json`
-stores slice names, dimensions, crop coordinates and labels.
-`normalization.json` holds method-specific test extrema.
-`train_*.npy` and `validation_*.npy` store healthy raw pixels per method.
-Keep these files, the saved config, timing and coverage together on private
-storage. They contain sensitive data. Do not commit notebook outputs.
+### Patch statistics
 
-**Existing evaluation.** Run notebook steps 1–4 with `mode="auto"`. Check
-that step 4 detects saved test scores in `output_dir`. Run 5a, 5b and 8.
-Step 5a extracts `Brain_AD.zip` or `BraTS2021.tar.gz` from
-`/content/drive/MyDrive/colab_backup/dataset/` as in training. Step 8
-uses the recorded checkpoint, split digest, settings and cached centroids.
-It only appends missing healthy split/method files. Keep the original
-checkpoint at its recorded path. Official thresholds, maps and metrics
-remain unchanged. With all references present, steps 5a, 5b and 8 do nothing.
+Notebook step 10 displays six maps from `patch_statistics.npz`. New reports
+also save `figures/patch_statistics.png`. For older runs with raw grids,
+step 10 reads the grids on CPU without loading the MRI arrays or running
+inference. Runs without grids still support the continuous report.
 
-**CPU analysis.** Run 1–4 with `mode="cpu"`, then 11 and 14. Steps 12a–b
-show statistics, 13 shows a static grid and 15 exposes the current table.
-With old validation files alone, select `validation` in step 11. No dataset,
-weights, Hugging Face login or GPU is needed. The first call indexes test
-files once and sorts raw reference scores on temporary local disk. Each
-method builds its healthy index on first use. Allow local space for both
-test maps and healthy scores plus a validation index (four bytes per score).
-Close unused analyses before rebuilding indexes on a constrained runtime.
+Each test slice contributes once, including normal and tumor slices. The
+input is the raw JEPA prediction error or K-Means distance at each grid
+location, before interpolation, smoothing and min-max normalization.
+For each method, `mean` and `std` describe the mean and population standard
+deviation across slices. `argmax_frequency` is the fraction of slices whose
+maximum occurs at that location. Ties split one vote equally. The plot
+shows percentages. Uncovered JEPA positions are excluded and shown in
+gray (NaN). K-Means uses every patch.
+
+For example, `stats["JEPA_argmax_frequency"]` in step 10 contains the
+frequency grid. The maximum of a raw grid can move after smoothing, so
+these maps describe patch behavior before the image AUROC scoring step.
+
+### CPU exploration and replay
+
+For saved results run notebook steps 1–4 with `mode="cpu"`, then 7 and 8.
+No checkpoint, dataset, Hugging Face login or GPU is needed. Rerun step 8
+to sample without replacement, or pass an integer seed to repeat the rows.
+Only the requested slice files are opened. Each method uses a fixed
+test-wide heatmap scale.
 
 ```python
-from src.evaluation.qualitative import analyze_segmentation
+from src.evaluation.visualization import random_slices
 
-analysis = analyze_segmentation(output_dir, method="JEPA", pixel_quantile=0.99,
-                                calibration_source="train_validation")
-display(analysis.summary())
-analysis.plot_statistics()
-analysis.visualize(group="Failed", n=5)
-analysis.interactive(group="random", n=10)
-display(analysis.df)
+display(random_slices(output_dir, n=5, seed=None))
 ```
 
-**Choosing a quantile.** Start with a healthy false-positive budget.
-At q = 0.99 about 1% of reference pixels exceed the cutoff, potentially
-hundreds per slice. Compare train and validation exceedance rates. Both
-models have seen training images, so validation alone is a useful check
-for an optimistic training distribution. Inspect overlap between test
-classes and Dice versus lesion size to diagnose failure modes. If even
-oracle Dice is low, a single global threshold has limited room to help.
-Test curves are descriptive only. Freeze the operating point independently
-of test labels. Step 16 replays the original thresholds in a separate folder.
-
-The slider spans 0.9000–0.9999. Each raw cutoff matches the empirical
-linear quantile. A slice is positive when at least `min_tumor_pixels` ROI
-pixels exceed it. This count only changes image classification. Confusion
-matrices have true classes in rows and predictions in columns (0 normal,
-1 tumor). Slice statistics use tumor slices only. Recall intervals are
-Failed [0, 5%), Poor [5, 40%), Partial [40, 75%) and Good [75, 100%].
-Tumor fraction divides positive ROI truth pixels by full image area.
-Random samples include both classes. All mode rotates through nonempty
-groups up to the requested total. Method and slider changes pin the same
-images. Resample draws again from frozen groups, and Refresh groups
-rebuilds them at the current cutoff. An integer seed repeats the sequence
-of draws. Leave it blank or use None for fresh draws. Heatmaps use the
-saved per-method global min–max scale throughout.
-
-The 300 dpi figures include pixel PR and ROC, score densities, Dice against
-quantile, coverage and a seeded sample alternating normal and tumor slices.
-`extremes_and_errors.png` separately shows the highest and lowest tumor
-Dice per method and, when present, the largest false-positive counts on
-normal slices and false-negative counts on tumor slices. These are selected
-examples, not an estimate of typical performance. Keep all results and
-notebook outputs private. Clear notebook outputs before sharing code.
+For fresh inference run steps 1–8 in auto mode with a new output folder.
+Step 5 extracts `Brain_AD.zip` or `BraTS2021.tar.gz` from
+`/content/drive/MyDrive/colab_backup/dataset/` if needed.
+An existing manifest always skips inference. Step 9 optionally rebuilds
+the continuous report with `evaluate_saved(output_dir, output_dir / "cpu_replay")`.
+It reads all test scores and reuses the recorded timings. It requires a new
+destination and ignores any existing calibration files.

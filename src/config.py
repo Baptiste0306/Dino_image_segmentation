@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Annotated, Literal, Self
+from typing import Literal, Self
 
 import yaml
 from pydantic import (
@@ -119,50 +119,22 @@ class Postprocessing(Settings):
     exclude_background: StrictBool
 
 
-Quantile = Annotated[float, Field(gt=0, lt=1)]
-
-
-CalibrationSource = Literal["train", "validation", "train_validation"]
-
-
-class Calibration(Settings):
-    source: CalibrationSource = "train_validation"
-    threshold_quantile: Quantile
-    sensitivity_quantiles: list[Quantile] = Field(min_length=1)
-
-
-class Exploration(Settings):
-    quantile_range: tuple[Quantile, Quantile]
-    min_tumor_pixels: PositiveInt
-    curve_steps: int = Field(ge=2)
-
-    @model_validator(mode="after")
-    def check_range(self) -> Self:
-        if self.quantile_range[0] >= self.quantile_range[1]:
-            raise ValueError("Expected increasing quantile bounds")
-        return self
-
-
 class Evaluation(Settings):
-    exploration: Exploration
     batch_size: PositiveInt
     kmeans: KMeansSettings
     jepa: JEPASettings
     postprocessing: Postprocessing
-    calibration: Calibration
     num_visualizations: PositiveInt
 
     @model_validator(mode="before")
     @classmethod
     def from_snapshot(cls, values: object) -> object:
-        """Use current evaluation defaults for checkpoints predating CPU exploration."""
-        if isinstance(values, dict) and "exploration" not in values and "save_anomaly_maps" in values:
+        """Ignore obsolete threshold settings in existing experiments."""
+        if not isinstance(values, dict):
+            return values
+        if "save_anomaly_maps" in values:
             return _evaluation_defaults()
-        if isinstance(values, dict) and "pixel_threshold" in values.get("exploration", {}):
-            options = {**_evaluation_defaults()["exploration"], **values["exploration"]}
-            options.pop("pixel_threshold")
-            return {**values, "exploration": options}
-        return values
+        return {k: v for k, v in values.items() if k not in ("calibration", "exploration")}
 
 
 def _evaluation_defaults() -> dict:

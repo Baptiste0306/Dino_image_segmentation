@@ -4,8 +4,8 @@
 
 On BMAD and MedIAnomaly BraTS2021 slices, does contextual prediction improve tumor
 localization over global K-Means on the same frozen DINOv3 features?
-The primary endpoint is pooled pixel average precision. Secondary endpoints
-include pixel and slice AUROC/AP, healthy-calibrated Dice and resource use.
+Primary endpoints are pooled pixel AUROC and image AUROC using slice maxima.
+Secondary endpoints are pixel and image average precision. Track resource use.
 A slice without a visible lesion does not establish a healthy patient.
 
 P0 establishes the measurement protocol. P1 isolates data, scoring and
@@ -21,23 +21,24 @@ evidence becomes available.
 - [x] INF-03 · Include black background by default. Allow an explicit exclusion study.
 - [x] INF-04 · Replay seeds 0–29 across images, record coverage and leave unobserved patch scores at zero.
 - [x] INF-05 · Average L2 errors, resize twice, restore borders, smooth and scale globally per method. Report pixel and image AP/AUROC.
-- [x] INF-06 · Save continuous scores, geometry and truth. Separate CPU exploration from official validation cutoffs.
+- [x] INF-06 · Save continuous scores, geometry and truth. Support CPU replay from saved maps.
 - [x] INF-07 · Check sampling, contexts, coverage, error aggregation, scaling and batch equivalence.
 - [ ] RUN-01 · Evaluate the original best checkpoint on Colab. Check file pairing, split digest, model revision, coverage and memory.
 - [ ] RUN-02 · Compare against previously measured results at the same checkpoint and split. Treat this as a combined protocol effect. Do not attribute a joint change to any individual step.
 
-## P0 · Segmentation diagnostics at a fixed checkpoint
+## P0 · Continuous evaluation and next ablation
 
-- [x] EVAL-01 · Cache healthy training and validation scores separately. Compare exact raw quantiles without test calibration.
-- [x] EVAL-02 · Report slice Dice, recall groups, lesion size and missed tumors.
-- [x] EVAL-03 · Plot score overlap, healthy split differences, size effects and quantile sensitivity.
-- [x] EVAL-04 · Compare pinned slices and error maps with independent pixel and image decisions.
-- [x] EVAL-05 · Complete older evaluations in Colab and explore saved scores on CPU.
-- [ ] RUN-03 · Fix a healthy false-positive budget before test analysis. Compare calibration sources at the same checkpoint and quantify validation drift, missed lesions and size effects.
+- [x] EVAL-01 · Remove calibration passes and threshold-based analysis from evaluation.
+- [x] EVAL-02 · Report pixel and image AUROC, AP, timing and GPU memory.
+- [x] EVAL-03 · Keep ROC, precision-recall, score distributions and mask coverage.
+- [x] EVAL-04 · Sample four-column comparisons on CPU from existing and new runs.
+- [x] EVAL-05 · Save both raw patch grids before interpolation and smoothing.
+- [x] EVAL-06 · Map mean, population standard deviation and maximum frequency by patch for both methods. Exclude unobserved JEPA positions.
+- [ ] EXP-04 · Next, measure spatial bias on the bottom and right ViT borders. Compare raw patch scores with interior locations for both methods at a fixed checkpoint, split and mask plan. Account for JEPA coverage and distinguish uncovered patches from low errors. Establish the baseline before testing any correction.
 
 ## P1 · Measurement and data
 
-- [ ] EXP-01 · Include versus exclude exact black pixels. Keep predictions and smoothing fixed. Recalibrate on the corresponding validation region.
+- [ ] EXP-01 · Include versus exclude exact black pixels. Keep predictions and smoothing fixed.
 - [ ] EXP-02 · Measure the effect of spatial coverage at fixed mask count and compute budget. Report coverage by location and errors near borders.
 - [ ] EXP-03 · Compare global and spatially dependent thresholds estimated only from normal validation images. Match validation false-positive rates.
 - [x] DATA-01 · Select BMAD or MedIAnomaly through `data.dataset`. Preserve the BMAD splits, use only good slices for fitting and checkpoint selection, and report patient overlap. Check both layouts on synthetic files.
@@ -69,7 +70,7 @@ evidence becomes available.
 Keep a fixed reference run for each stage. Change one factor per comparison
 and identify unavoidable confounders. Compare models on the same slices with
 the same transformations and postprocessing. Keep the test set out of model
-selection. Treat oracle Dice and interactive thresholds as exploratory only.
+selection.
 
 | Run ID | Reference | Change | Evidence | Conclusion |
 | --- | --- | --- | --- | --- |

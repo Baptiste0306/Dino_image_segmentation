@@ -17,10 +17,11 @@ class SavedSlice:
     mask: np.ndarray
     roi: np.ndarray
     maps: dict[str, np.ndarray]
+    grids: dict[str, np.ndarray]
 
 
 def normalize(scores: np.ndarray, limits: dict[str, float]) -> np.ndarray:
-    """Use one pair of extrema per method, including for a constant map."""
+    """Scale with this method's global test extrema, leaving raw scores intact."""
     return (scores - limits["min"]) / (limits["max"] - limits["min"] + 1e-8)
 
 
@@ -35,10 +36,22 @@ class SavedScores:
     def __len__(self) -> int:
         return len(self.records)
 
+    def grids(self, index: int) -> dict[str, np.ndarray]:
+        """Read only the small raw grids when no cached patch report is available."""
+        path = self.folder / "anomaly_maps" / self.records[index]["file"]
+        with np.load(path, allow_pickle=False) as data:
+            return _read_grids(data)
+
     def __getitem__(self, index: int) -> SavedSlice:
         record = self.records[index]
         with np.load(self.folder / "anomaly_maps" / record["file"], allow_pickle=False) as data:
             return SavedSlice(
                 record["name"], record["label"], data["original"], data["mask"], data["roi"],
                 {name: data[name] for name in self.limits},
+                _read_grids(data),
             )
+
+
+def _read_grids(data: np.lib.npyio.NpzFile) -> dict[str, np.ndarray]:
+    """Archives predating patch export return an empty dictionary."""
+    return {name: data[f"grid_{name}"] for name in METHODS if f"grid_{name}" in data.files}
