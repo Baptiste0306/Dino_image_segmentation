@@ -10,7 +10,7 @@ embeddings. The training loop updates only the predictor and saves one
 checkpoint per completed epoch plus the best validation checkpoint.
 The [evaluation pipeline](src/evaluation/evaluate.py) compares this predictor
 with global K-Means on the same frozen features. Tests use synthetic data.
-Real MRI training and evaluation remain unverified.
+Real MRI training and evaluation remain unverified. See the [experiment roadmap](ROADMAP.md).
 
 ## Train on Colab
 
@@ -18,8 +18,10 @@ Open [training.ipynb](notebooks/training.ipynb) once this revision is available
 on GitHub. Use Python 3.11+ and a CUDA runtime. Accept the DINOv3 model
 license, store a read token as `HF_TOKEN` in Colab Secrets and allow the
 notebook to access it. Keep outputs private and clear them before sharing.
-Extract the [MedIAnomaly archive](https://zenodo.org/records/12677223) to
-local runtime storage. The expected path is `/content/BraTS2021/train/*.png`.
+Extract the selected benchmark to local runtime storage. Both notebooks
+use `selection = "yaml"` by default. Choose `bmad` or `medianomaly` in the
+Colab selector to override the YAML for a new experiment. For an existing
+experiment, select its dataset and point to its saved directory.
 Mount Drive for persistent experiment files.
 
 ```python
@@ -29,8 +31,8 @@ from src.training.train import train
 config = load_config("configs/default.yaml")
 results = train(
     config=config,
-    data_dir="/content/BraTS2021",
-    output_dir="/content/drive/MyDrive/MADJEPA/experiment_01",
+    data_dir="/content/BraTS2021_slice",
+    output_dir="/content/drive/MyDrive/project_MADJEPA/bmad/experiment_01",
     resume_from=None,
 )
 ```
@@ -85,6 +87,28 @@ native CUDA BF16, CUDA FP16 with gradient scaling, or FP32. Set
 There is no EMA or distributed training.
 
 ## Training and validation data
+
+Set `data.dataset` in [configs/default.yaml](configs/default.yaml). New
+experiments default to `bmad`. Configurations and checkpoints without
+this field are interpreted as `medianomaly`. Use a separate experiment
+directory for each benchmark. Data and model settings must match on resume.
+
+| Dataset | Local root | Training | Checkpoint selection and calibration |
+| --- | --- | --- | --- |
+| `bmad` | `/content/BraTS2021_slice` | `train/good/` | `valid/good/img/` |
+| `medianomaly` | `/content/BraTS2021` | Normal subset of `train/` | Held-out normal subset of `train/` |
+
+BMAD uses the official splits regardless of `validation_ratio`. Both
+`valid/` and `test/` contain `good/` and `Ungood/` (capital U), each with
+`img/` and `label/`. The validation loader counts `Ungood` files but never
+feeds them to the model. During evaluation, both test classes are paired
+with same-named masks. The folder determines the class. In `00002_60.png`,
+`00002` identifies the patient. The loader reports slice and distinct
+patient counts per split and class. At test loading it warns about patients
+shared with either validation class without changing split membership.
+
+For [MedIAnomaly](https://zenodo.org/records/12677223), keep the original
+folder layout and patient grouping.
 
 Following the [MedIAnomaly loader](https://github.com/caiyu6666/MedIAnomaly/blob/main/reconstruction/dataloaders/dataload.py),
 [the dataset](src/data/dataset.py) opens only normal slices directly under
@@ -237,7 +261,7 @@ backbone = DINOv3ViTModel(DINOv3ViTConfig(
 ))
 encoder = DINOv3Encoder(backbone, patch_size=cfg.mask.patch_size)
 predictor = JEPAPredictor(encoder.output_dim, cfg.grid_size, **cfg.predictor.model_dump())
-transform = make_transforms(train=False, **cfg.data.model_dump())
+transform = make_transforms(train=False, **cfg.data.transform_kwargs())
 slices = []
 for intensity in (80, 180):
     image = Image.new("L", (224, 224))
@@ -306,18 +330,18 @@ For a local Python environment install `pip install -r requirements.txt`.
 from src.evaluation.evaluate import evaluate
 
 results = evaluate(
-    experiment_dir="/content/drive/MyDrive/MADJEPA/experiment_01",
-    data_dir="/content/BraTS2021",
+    experiment_dir="/content/drive/MyDrive/project_MADJEPA/bmad/experiment_01",
+    data_dir="/content/BraTS2021_slice",
     checkpoint="best_checkpoint.pt",
-    output_dir="/content/drive/MyDrive/MADJEPA/experiment_01/evaluation",
+    output_dir="/content/drive/MyDrive/project_MADJEPA/bmad/experiment_01/evaluation_madjepa",
 )
 print(results)
 ```
 
 The checkpoint must have been chosen using training validation loss.
-Older experiment YAML files without an `evaluation` section inherit it from
-[the defaults](configs/default.yaml). To customize evaluation, copy that
-section into the experiment YAML and edit only its evaluation fields.
+Saved training snapshots use the same training settings. The notebook reads
+inference settings from [configs/default.yaml](configs/default.yaml) and passes
+them as `settings=load_config().evaluation` without modifying the experiment.
 Use a fresh output directory for each protocol. Never select settings
 based on test scores. If CUDA memory is limited, reduce
 `evaluation.jepa.masks_per_batch` or `evaluation.batch_size`.
@@ -334,8 +358,10 @@ The [MedIAnomaly loader](https://github.com/caiyu6666/MedIAnomaly/blob/main/reco
 pairs `test/tumor/*flair*.png` with `test/annotation/*seg*.png` by replacing
 `flair` with `seg`. Annotations are binarized at nonzero values in original
 coordinates. Slices from `test/normal/` have all-zero masks. Duplicate
-slice names, detected patient overlap, missing annotations and incompatible
-sizes stop evaluation. Unknown patient IDs generate a warning. Verify actual
+slice names, missing annotations and incompatible sizes stop evaluation.
+Detected patient overlap with the training pool stops MedIAnomaly evaluation.
+BMAD retains its official validation and test cohorts and reports overlap.
+Unknown patient IDs generate a warning. Verify actual
 identifiers on Colab. The digest cannot detect changed image contents at
 the same path. Do not mix data versions.
 
@@ -348,27 +374,39 @@ the same path. Do not mix data versions.
   Each patch receives its Euclidean distance to the closest centroid.
   `kmeans_centroids.npy` and `kmeans_cache.json` allow reuse for matching
   settings, split and backbone. Remove both if image contents changed.
-- **JEPA.** Following [MADJEPA's random boxes](https://github.com/Sabina085/madjepa/blob/main/src/inference/generate_predictions_random_boxes.py)
-  and [BraTS configuration](https://github.com/Sabina085/madjepa/blob/main/configs/inference_anomaly_detection/BraTS2021_slice.yaml),
-  we average L2 prediction errors over 30 rectangles of 6 × 6 patches.
-  Unlike the [original sampler](https://github.com/Sabina085/madjepa/blob/main/src/utils/inference.py),
-  nine initial rectangles cover the full 14 × 14 grid, including its last
-  row and column. The remaining 21 origins are sampled without replacement.
-  Every validation and test slice uses the same rectangles. Context contains
-  every patch outside the current rectangle. Training masks are unchanged.
-- **Shared geometry.** Both methods reuse one full encoder pass per batch.
-  As in [MADJEPA's map construction](https://github.com/Sabina085/madjepa/blob/main/src/evaluation/build_anomaly_maps.py),
-  the patch map is resized bilinearly and placed back in the original slice.
-  We apply Gaussian smoothing with sigma 4 in original pixels and exclude
-  exactly black original pixels. Annotations never define the region of
-  interest (ROI). Empty ROIs are reported as errors. No per-image rescaling
-  is applied. Distillation and intensity baselines are outside this comparison.
-  MADJEPA's BMAD scores require matching data and evaluation protocols to
-  be directly comparable.
+- **JEPA.** Inference follows [MADJEPA 61fa996](https://github.com/Sabina085/madjepa/blob/61fa996e87d9029cde242ae0835c52ce7446498f/src/inference/generate_predictions_random_boxes.py).
+  The same 30 seeds (0 through 29) apply to all validation and test images.
+  A single Torch draw determines area and aspect ratio using the checkpoint's
+  training ranges. Python samples patch-aligned origins with inclusive final
+  positions. The [context sampler](https://github.com/Sabina085/madjepa/blob/61fa996e87d9029cde242ae0835c52ce7446498f/src/utils/inference.py)
+  restarts at attempt one for each target, using Torch sizes and NumPy
+  RandomState positions with exclusive upper bounds. The default initial
+  context is the top-left 13 × 13 region. Subtract the target before attention.
+  Invalid configurations stop after the configured attempt limit.
+  Only pairs with equal target and context lengths share a forward pass.
+- **Coverage.** With the default 14 × 14 grid, the reference draws yield
+  997 patch predictions across 186 distinct patches. Average L2 errors
+  per patch. The 10 uncovered patches start at zero. Interpolation and
+  smoothing can spread neighboring scores into those locations.
+- **Shared geometry.** Both methods reuse one full encoder pass. Following
+  [MADJEPA map construction](https://github.com/Sabina085/madjepa/blob/61fa996e87d9029cde242ae0835c52ce7446498f/src/utils/anomaly_maps.py),
+  bilinear interpolation first reaches the model input size (224 × 224),
+  then the original crop size. Restore zero borders and apply Gaussian
+  smoothing at sigma 4 in original pixels. We use PyTorch with
+  `align_corners=False` and exclusive Pillow crop bounds. MADJEPA uses
+  OpenCV and inclusive coordinates. Small numerical differences are possible.
+  The ROI includes the entire image by default. Set
+  `evaluation.postprocessing.exclude_background: true` to exclude original
+  black pixels. Never use annotations to define the ROI.
+- **Scale.** For continuous metrics each method uses its own test-wide
+  `(score - min) / (max - min + 1e-8)` over all ROI pixels. A constant
+  distribution maps to zero. This retrospective scale is specific to the
+  test cohort. It never sets the validation operating points. Comparing
+  absolute results to BMAD requires matching the datasets and splits.
 
 ### Metric conventions
 
-Each method has its own 99th percentile over **all normal validation ROI
+Each method has its own raw 99th percentile over **all normal validation ROI
 pixels** after postprocessing. Only scores strictly above this threshold
 are positive. The 95th, 97.5th, 99th, 99.5th and 99.9th percentiles also
 give an operating-point sensitivity analysis. Tied scores can make realized
@@ -399,8 +437,41 @@ false-positive rates differ. No test threshold is used for deployment.
 contains the same values. `per_image_metrics.csv` records slice labels,
 scores and segmentation errors. `sensitivity_analysis.csv` lists results at
 each calibrated quantile. `evaluation_config.yaml` and `run.json` identify
-the settings, checkpoint and split. When enabled, `anomaly_maps/` contains
-one compressed NumPy file per slice with both original-size maps.
+the settings, checkpoint and split. Per-image scores and operating thresholds
+are stored in raw units. AP and AUROC use normalized scores. Pixel and
+image classification reports in the notebook are exploratory.
+
+### CPU replay and exploration
+
+Every evaluation saves `anomaly_maps/*.npz` with both raw postprocessed
+maps, the original slice, binary truth and ROI. `scores_manifest.json`
+stores slice names, dimensions, crop coordinates and labels.
+`normalization.json` holds method-specific test extrema.
+`validation_*.npy` stores the pooled raw calibration pixels.
+Keep these files, the saved config, timing and coverage together on private
+storage. They contain sensitive data. Do not commit notebook outputs.
+
+For CPU-only analysis set `replay_only = True` in notebook step 4, then run
+steps 9–12. No dataset, model weights, Hugging Face login or GPU is needed.
+The Explorer sorts each slice's scores once to speed up repeated queries.
+The full report can also be regenerated in a new directory.
+
+```python
+from src.evaluation.evaluate import evaluate_saved
+from src.evaluation.explore import controls
+
+results = evaluate_saved(output_dir, output_dir / "cpu_replay")
+controls(output_dir)
+```
+
+Each method has independent controls. A pixel is positive when its normalized
+score strictly exceeds `pixel_threshold`. A slice is positive when at least
+`min_tumor_pixels` ROI pixels are positive. Report rows and confusion matrices
+use 0 for normal and 1 for tumor. Rows represent truth and columns predictions.
+Both levels show precision, recall and Dice across pixel thresholds at the
+chosen minimum pixel count. These read-only test views must not be used to
+select deployment settings. They do not affect continuous scores or official
+validation-calibrated results.
 
 The 300 dpi figures include pixel PR and ROC, score densities, Dice against
 quantile, coverage and a seeded sample alternating normal and tumor slices.

@@ -14,12 +14,15 @@ def foreground(original: np.ndarray, exclude_background: bool) -> np.ndarray:
 
 
 def restore_map(
-    scores: Tensor, box: tuple[int, int, int, int], roi: np.ndarray, config: Postprocessing
+    scores: Tensor, box: tuple[int, int, int, int], roi: np.ndarray, config: Postprocessing,
+    model_size: int,
 ) -> np.ndarray:
     """Undo the deterministic crop, smooth in original pixels and exclude background."""
     left, top, right, bottom = box
+    grid = scores[None, None]
+    grid = interpolate(grid, size=(model_size, model_size), mode=config.interpolation, align_corners=False)
     crop = interpolate(
-        scores[None, None], size=(bottom - top, right - left),
+        grid, size=(bottom - top, right - left),
         mode=config.interpolation, align_corners=False,
     )
     result = np.zeros(roi.shape, dtype=np.float32)

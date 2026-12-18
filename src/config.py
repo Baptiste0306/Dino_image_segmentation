@@ -16,11 +16,16 @@ class Settings(BaseModel):
 
 
 class Data(Settings):
+    dataset: Literal["bmad", "medianomaly"] = "medianomaly"
     crop_size: PositiveInt
     crop_scale: Range
     count_border_pixels: NonNegativeInt
     mean: tuple[float, float, float]
     std: tuple[PositiveFloat, PositiveFloat, PositiveFloat]
+
+    def transform_kwargs(self) -> dict:
+        """Pass only image preprocessing settings to torchvision."""
+        return self.model_dump(exclude={"dataset"})
 
 
 class Mask(Settings):
@@ -102,8 +107,6 @@ class KMeansSettings(Settings):
 
 class JEPASettings(Settings):
     num_masks: PositiveInt
-    mask_height: PositiveInt
-    mask_width: PositiveInt
     masks_per_batch: PositiveInt
     seed: NonNegativeInt
     distance: Literal["l2"]
@@ -124,20 +127,38 @@ class Calibration(Settings):
     sensitivity_quantiles: list[Quantile] = Field(min_length=1)
 
 
+class Exploration(Settings):
+    pixel_threshold: float = Field(ge=0, le=1)
+    min_tumor_pixels: PositiveInt
+    curve_steps: int = Field(ge=2)
+
+
 class Evaluation(Settings):
+    exploration: Exploration
     batch_size: PositiveInt
     kmeans: KMeansSettings
     jepa: JEPASettings
     postprocessing: Postprocessing
     calibration: Calibration
-    save_anomaly_maps: StrictBool
     num_visualizations: PositiveInt
+
+    @model_validator(mode="before")
+    @classmethod
+    def from_snapshot(cls, values: object) -> object:
+        """Use current evaluation defaults for checkpoints predating CPU exploration."""
+        if isinstance(values, dict) and "exploration" not in values and "save_anomaly_maps" in values:
+            return _evaluation_defaults()
+        return values
+
+
+def _evaluation_defaults() -> dict:
+    """Read the evaluation section independently of training settings."""
+    return yaml.safe_load(DEFAULT_PATH.read_text(encoding="utf-8"))["evaluation"]
 
 
 def _default_evaluation() -> Evaluation:
     """Supply current evaluation settings for older training experiments."""
-    defaults = yaml.safe_load(DEFAULT_PATH.read_text(encoding="utf-8"))
-    return Evaluation.model_validate(defaults["evaluation"])
+    return Evaluation.model_validate(_evaluation_defaults())
 
 
 class Config(Settings):

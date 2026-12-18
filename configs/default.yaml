@@ -1,4 +1,5 @@
 data:
+  dataset: bmad  # bmad or medianomaly
   crop_size: 224
   crop_scale: [0.8, 1.0]
   count_border_pixels: 2
@@ -64,18 +65,19 @@ evaluation:
     random_state: 42
   jepa:
     num_masks: 30
-    mask_height: 6
-    mask_width: 6
     masks_per_batch: 2
-    seed: 42
+    seed: 0
     distance: l2
     aggregation: mean
   postprocessing:
     interpolation: bilinear
     gaussian_sigma: 4.0
-    exclude_background: true
+    exclude_background: false
+  exploration:
+    pixel_threshold: 0.5
+    min_tumor_pixels: 1
+    curve_steps: 101
   calibration:
     threshold_quantile: 0.99
     sensitivity_quantiles: [0.95, 0.975, 0.99, 0.995, 0.999]
-  save_anomaly_maps: false
   num_visualizations: 10

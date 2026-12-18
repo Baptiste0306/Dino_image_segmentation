@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 
@@ -13,7 +14,9 @@ from src.baselines.kmeans import KMeansAnomalyDetector
 from src.config import Config, load_config
 from src.data.dataset import build_dataloaders
 from src.evaluation.data import test_dataset as read_test
-from src.evaluation.evaluate import evaluate
+from src.evaluation.scores import SavedScores, normalize
+from src.evaluation.explore import Explorer, counts
+from src.evaluation.evaluate import evaluate, evaluate_saved
 from src.evaluation.metrics import calibrate, ranking, segmentation
 from src.inference.anomaly_maps import foreground, restore_map
 from src.inference.jepa import JEPAInference, make_masks
@@ -22,6 +25,9 @@ from src.training.train import _split_digest, build_models
 
 def test_evaluation_config() -> None:
     data = load_config().model_dump()
+    snapshot = load_config().model_dump()
+    snapshot["evaluation"] = {"save_anomaly_maps": False}
+    assert Config.model_validate(snapshot).evaluation == load_config().evaluation
     data["evaluation"]["calibration"]["threshold_quantile"] = 1.1
     with pytest.raises(ValidationError):
         Config.model_validate(data)
@@ -36,15 +42,19 @@ def test_distances() -> None:
 
 def test_masks_and_errors() -> None:
     """Compare vectorized errors against a patch-by-patch reference."""
-    cfg = load_config().evaluation.jepa
-    masks = make_masks(14, cfg)
-    assert masks.shape == (30, 36)
-    assert masks.unique(dim=0).size(0) == 30
-    assert torch.bincount(masks.flatten(), minlength=196).min() > 0
-    assert torch.equal(masks, make_masks(14, cfg))
-    with pytest.raises(ValueError):
-        make_masks(14, cfg.model_copy(update={"num_masks": 8}))
-
+    cfg = load_config()
+    pairs = make_masks(cfg)
+    flat = torch.cat([target for target, _ in pairs])
+    # Reference sequence from MADJEPA 61fa996, Torch sizes and Python pixel offsets.
+    assert hashlib.sha256(bytes(flat.tolist())).hexdigest() == (
+        "f80e2ef146ab66207a180b544c4034621ef77247e8d73df02648723a62a0fd8c"
+    )
+    coverage = torch.bincount(flat, minlength=196)
+    assert coverage.sum() == 997
+    assert (coverage == 0).nonzero().flatten().tolist() == [0, 13, 14, 28, 182, 183, 184, 185, 186, 187]
+    initial = torch.arange(196).view(14, 14)[:13, :13].flatten()
+    for target, context in pairs:
+        assert torch.equal(context, initial[~torch.isin(initial, target)])
     images = torch.tensor([1., 4.]).view(2, 1, 1, 1)
     full = torch.arange(196).float().view(1, -1, 1).expand(2, -1, -1)
 
@@ -55,12 +65,13 @@ def test_masks_and_errors() -> None:
         return context[:, :1] + pred[0][:, :, None] * 0.5
 
     expected = torch.zeros(2, 196)
-    for indices in masks:
-        first_visible = min(set(range(196)) - set(indices.tolist()))
+    for indices, visible in pairs:
+        first_visible = visible[0]
         expected[:, indices] += (images.flatten()[:, None] + first_visible - indices * 0.5).abs()
-    expected /= torch.bincount(masks.flatten())
+    expected /= coverage.clamp_min(1)
     for chunk in (1, 2, 7):
-        model = JEPAInference(14, cfg.model_copy(update={"masks_per_batch": chunk}), images.device)
+        cfg.evaluation.jepa.masks_per_batch = chunk
+        model = JEPAInference(cfg, images.device)
         result = model.score(images, full, encoder, predictor)
         torch.testing.assert_close(result.flatten(1), expected)
         for i in range(2):
@@ -76,10 +87,19 @@ def test_restore() -> None:
     original[2, 5] = 0
     roi = foreground(original, True)
     scores = torch.tensor([[1., 2.], [3., 4.]])
-    output = restore_map(scores, (3, 1, 7, 5), roi, post)
+    output = restore_map(scores, (3, 1, 7, 5), roi, post, model_size=8)
     assert output.shape == original.shape and not output[~roi].any()
     assert output[1, 3] == 1 and output[4, 6] == 4
     assert output[2, 4] == pytest.approx(1.75)
+    double = restore_map(scores, (3, 1, 7, 5), roi, post, model_size=3)
+    assert double[2, 4] == pytest.approx(1.9375)
+    assert foreground(original, False).all()
+
+
+def test_scaling() -> None:
+    limits = {"min": 2.0, "max": 10.0}
+    np.testing.assert_allclose(normalize(np.array([4., 6.]), limits), [0.25, 0.5])
+    assert not normalize(np.ones(2), {"min": 1., "max": 1.}).any()
 
 
 def test_metrics() -> None:
@@ -102,16 +122,17 @@ def test_metrics() -> None:
 def test_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Use a real tiny encoder and predictor, with no training or network."""
     data = load_config().model_dump()
-    data["data"]["crop_size"] = 64
+    data["data"].update(dataset="medianomaly", crop_size=64)
     data["mask"].update(patch_size=8, num_pred_masks=2)
     data["predictor"].update(embed_dim=32, num_heads=4)
     data["training"].update(num_workers=0, validation_ratio=0.25)
-    data["evaluation"].update(batch_size=2, num_visualizations=2, save_anomaly_maps=True)
+    data["evaluation"].update(batch_size=2, num_visualizations=2)
     data["evaluation"]["kmeans"].update(n_clusters=3, batch_size=64, max_iter=3)
-    data["evaluation"]["jepa"].update(num_masks=6, mask_width=4, mask_height=4)
+    data["evaluation"]["jepa"].update(num_masks=6)
     cfg = Config.model_validate(data)
-    legacy = cfg.model_dump(exclude={"evaluation"})
-    assert Config.model_validate(legacy).evaluation.batch_size == 8
+    snapshot = cfg.model_dump(exclude={"evaluation"})
+    del snapshot["data"]["dataset"]
+    assert Config.model_validate(snapshot).evaluation.batch_size == 8
 
     for folder in ("train", "test/normal", "test/tumor", "test/annotation"):
         (tmp_path / folder).mkdir(parents=True)
@@ -140,7 +161,7 @@ def test_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     predictor.eval()
     images = torch.stack([test[0].image, test[1].image])
     full = encoder(images)
-    jepa = JEPAInference(cfg.grid_size, cfg.evaluation.jepa, images.device)
+    jepa = JEPAInference(cfg, images.device)
     batched = jepa.score(images, full, encoder, predictor)
     single = torch.cat([
         jepa.score(images[i:i+1], full[i:i+1], encoder, predictor) for i in range(2)
@@ -148,7 +169,7 @@ def test_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     torch.testing.assert_close(batched, single)
     (tmp_path / "config.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
     torch.save({
-        "config": legacy, "backbone": cfg.encoder.model_name,
+        "config": snapshot, "backbone": cfg.encoder.model_name,
         "split_digest": _split_digest(*build_dataloaders(cfg, tmp_path)),
         "predictor": predictor.state_dict(),
     }, tmp_path / "best_checkpoint.pt")
@@ -172,6 +193,23 @@ def test_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert len(list((output / "figures").glob("*.png"))) == 7
     assert len(list((output / "anomaly_maps").glob("*.npz"))) == 2
     assert len(list(output.glob("*.csv"))) == 3
+    saved = SavedScores(output)
+    explorer = Explorer(saved)
+    for name in saved.limits:
+        maps = [normalize(item.maps[name], saved.limits[name]) for item in saved]
+        assert min(m.min() for m in maps) == pytest.approx(0)
+        assert max(m.max() for m in maps) == pytest.approx(1)
+        pixels, images_cm = explorer.matrices(name, np.array([0.5, 1.]), 10)
+        actual = np.concatenate([item.mask.flatten() for item in saved])
+        detected = np.concatenate([m.flatten() > 0.5 for m in maps])
+        assert counts(pixels[0])["Dice"] == segmentation(actual, detected)["dice"]
+        assert images_cm[0, :, 1].tolist() == [int((m > 0.5).sum() >= 10) for m in maps]
+        assert images_cm[1, :, 1].sum() == 0
+    before = (output / "metrics.json").read_bytes()
+    with pytest.raises(FileExistsError):
+        evaluate_saved(output, output)
+    assert evaluate_saved(output, tmp_path / "replay") == results
+    assert before == (output / "metrics.json").read_bytes()
     Image.new("L", (40, 40), 100).save(tmp_path / "train/patient_9_flair.png")
     with pytest.raises(ValueError, match="split differs"):
-        evaluate(tmp_path, tmp_path)
+        evaluate(tmp_path, tmp_path, output_dir=tmp_path / "other")

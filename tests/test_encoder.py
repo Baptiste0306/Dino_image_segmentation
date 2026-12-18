@@ -62,7 +62,7 @@ def test_frozen_context(encoder: DINOv3Encoder) -> None:
 def check_batch(encoder: DINOv3Encoder) -> None:
     """T07: track each target back to its image and original patch indices."""
     cfg = load_config()
-    transform = make_transforms(train=False, **cfg.data.model_dump())
+    transform = make_transforms(train=False, **cfg.data.transform_kwargs())
     slices = [transform(Image.new("L", (80, 60), value)) for value in (80, 180)]
     collator = MaskCollator(cfg.data.crop_size, **cfg.mask.model_dump(), seed=cfg.training.seed)
     loader = DataLoader(slices, batch_size=2, collate_fn=collator)

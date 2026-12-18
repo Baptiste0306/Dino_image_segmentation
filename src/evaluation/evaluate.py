@@ -12,9 +12,10 @@ from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
 from src.baselines.kmeans import KMeansAnomalyDetector
-from src.config import Config, load_config
+from src.config import Config, Evaluation, load_config
 from src.data.dataset import BraTSDataset
 from src.data.transforms import make_transforms
+from src.evaluation.scores import SavedScores, normalize
 from src.evaluation.data import EvaluationDataset, Slice, test_dataset, training_paths
 from src.evaluation.metrics import calibrate, ranking, segmentation
 from src.evaluation.visualization import (
@@ -45,8 +46,12 @@ def _sync(device: torch.device) -> None:
 class Comparison:
     """Share one backbone, one verified split and fixed masks across methods."""
 
-    def __init__(self, experiment_dir: Path, data_dir: Path, checkpoint: str) -> None:
+    def __init__(
+        self, experiment_dir: Path, data_dir: Path, checkpoint: str, settings: Evaluation | None = None
+    ) -> None:
         config = load_config(experiment_dir / "config.yaml")
+        if settings is not None:
+            config.evaluation = settings
         state = torch.load(experiment_dir / checkpoint, map_location="cpu", weights_only=True)
         saved = Config.model_validate(state["config"])
         if saved.model_dump(exclude={"evaluation"}) != config.model_dump(exclude={"evaluation"}):
@@ -63,7 +68,7 @@ class Comparison:
         self.predictor.eval()
         self.encoder.eval()
         self.device = next(self.encoder.parameters()).device
-        self.jepa = JEPAInference(config.grid_size, self.settings.jepa, self.device)
+        self.jepa = JEPAInference(config, self.device)
 
     def fit_baseline(self, folder: Path) -> float:
         """Reuse only centroids from the same split, backbone, transforms and fit settings."""
@@ -85,7 +90,7 @@ class Comparison:
                 self.kmeans = KMeansAnomalyDetector(torch.from_numpy(centers).to(self.device))
                 return info["fit_seconds"]
 
-        transform = make_transforms(train=False, **self.config.data.model_dump())
+        transform = make_transforms(train=False, **self.config.data.transform_kwargs())
         loader = DataLoader(BraTSDataset(self.train_paths, transform), batch_size=self.settings.batch_size)
         _sync(self.device)
         start = perf_counter()
@@ -109,12 +114,13 @@ class Comparison:
         if "JEPA" in methods:
             grids["JEPA"] = self.jepa.score(images, full, self.encoder, self.predictor).cpu()
         post = self.settings.postprocessing
+        size = self.config.data.crop_size
         results = []
         for i, item in enumerate(batch):
             roi = foreground(item.original, post.exclude_background)
             if not roi.any():
                 raise ValueError(f"Empty foreground in {item.name}")
-            maps = {key: restore_map(grid[i], item.box, roi, post) for key, grid in grids.items()}
+            maps = {key: restore_map(grid[i], item.box, roi, post, size) for key, grid in grids.items()}
             if not all(np.isfinite(value).all() for value in maps.values()):
                 raise FloatingPointError(f"Non-finite score in {item.name}")
             results.append((roi, maps))
@@ -127,14 +133,18 @@ class Comparison:
             for item, (roi, maps) in zip(batch, self.maps(batch)):
                 yield item, roi, maps
 
-    def thresholds(self) -> dict[str, dict[float, float]]:
+    def thresholds(self, folder: Path) -> dict[str, dict[float, float]]:
         """Calibrate exclusively on the normal validation split."""
         scores = {name: [] for name in METHODS}
         for _, roi, maps in self.batches(self.validation, "Calibration"):
             for name in METHODS:
                 scores[name].append(maps[name][roi])
-        return {name: calibrate(np.concatenate(values), self.settings.calibration)
-                for name, values in scores.items()}
+        thresholds = {}
+        for name, arrays in scores.items():
+            pooled = np.concatenate(arrays)
+            np.save(folder / f"validation_{name}.npy", pooled)
+            thresholds[name] = calibrate(pooled, self.settings.calibration)
+        return thresholds
 
     def benchmark(self) -> dict[str, dict]:
         """Time each standalone method including transfer, backbone and restoration."""
@@ -160,37 +170,71 @@ class Comparison:
         return results
 
 
-def preview(experiment_dir: str | Path, data_dir: str | Path, count: int = 2) -> dict:
+def preview(
+    experiment_dir: str | Path, data_dir: str | Path, count: int = 2, settings: Evaluation | None = None
+) -> dict:
     """Smoke-test JEPA on normal validation images without fitting the baseline."""
-    run = Comparison(Path(experiment_dir), Path(data_dir), "best_checkpoint.pt")
+    run = Comparison(Path(experiment_dir), Path(data_dir), "best_checkpoint.pt", settings)
     items = [run.validation[i] for i in range(min(count, len(run.validation)))]
     return {item.name: maps["JEPA"].shape for item, (_, maps) in zip(items, run.maps(items, ("JEPA",)))}
 
 
-def _test(
-    run: Comparison, dataset: EvaluationDataset, folder: Path,
-    thresholds: dict[str, dict[float, float]], timing: dict[str, dict],
-) -> dict:
-    """Collect test predictions once. No test statistic changes the operating point."""
-    settings = run.settings
+def _save_scores(run: Comparison, dataset: EvaluationDataset, folder: Path) -> None:
+    """Persist raw scores and ground truth before threshold-independent CPU analysis."""
+    maps_dir = folder / "anomaly_maps"
+    maps_dir.mkdir(exist_ok=True)
+    records = []
+    limits = {name: {"min": float("inf"), "max": float("-inf")} for name in METHODS}
+    for i, (item, roi, maps) in enumerate(run.batches(dataset, "Test")):
+        filename = f"{i:06d}.npz"
+        np.savez_compressed(maps_dir / filename, original=item.original, mask=item.mask, roi=roi, **maps)
+        records.append({
+            "name": item.name, "file": filename, "label": item.label,
+            "height": roi.shape[0], "width": roi.shape[1], "box": item.box,
+        })
+        for name, values in maps.items():
+            bounds = limits[name]
+            bounds["min"] = min(bounds["min"], float(values[roi].min()))
+            bounds["max"] = max(bounds["max"], float(values[roi].max()))
+    _json(folder / "normalization.json", limits)
+    _json(folder / "scores_manifest.json", records)
+
+
+def evaluate_saved(source: str | Path, output_dir: str | Path) -> dict:
+    """Rebuild the comparison on CPU in a separate directory, with no inference."""
+    source, folder = Path(source), Path(output_dir)
+    folder.mkdir(parents=True, exist_ok=False)
+    return _report(source, folder)
+
+
+def _report(source: Path, folder: Path) -> dict:
+    """Use raw validation cutoffs for decisions and global test scaling for ranking."""
+    saved = SavedScores(source)
+    config = load_config(source / "evaluation_config.yaml")
+    settings = config.evaluation
+    timing = json.loads((source / "timing.json").read_text(encoding="utf-8"))
+    thresholds = {
+        name: calibrate(np.load(source / f"validation_{name}.npy"), settings.calibration)
+        for name in METHODS
+    }
+    if source != folder:
+        _json(folder / "thresholds.json", thresholds)
     figures = folder / "figures"
+    figures.mkdir(exist_ok=True)
+    coverage_figure(np.load(source / "coverage.npy")).savefig(figures / "mask_coverage.png", dpi=300)
     quantile = settings.calibration.threshold_quantile
     cutoffs = {name: thresholds[name][quantile] for name in METHODS}
-    labels = [int(p in dataset.annotations) for p in dataset.paths]
+    labels = [record["label"] for record in saved.records]
     selected = select_examples(labels, settings.num_visualizations, settings.jepa.seed)
     examples, extremes = {}, {}
     scores = {name: [] for name in METHODS}
     truth, rows = [], []
-    if settings.save_anomaly_maps:
-        (folder / "anomaly_maps").mkdir(exist_ok=True)
-
-    for i, (item, roi, maps) in enumerate(run.batches(dataset, "Test")):
+    for i, item in enumerate(saved):
+        roi, maps = item.roi, item.maps
         actual = item.mask[roi]
         truth.append(actual)
         if i in selected:
             examples[i] = (item, maps)
-        if settings.save_anomaly_maps:
-            np.savez_compressed(folder / "anomaly_maps" / f"{item.name}.npz", **maps)
         for name in METHODS:
             values = maps[name][roi]
             scores[name].append(values)
@@ -220,14 +264,18 @@ def _test(
         maxima = np.array([a.max() for a in arrays])
         values = np.concatenate(arrays)
         del arrays
-        metrics, curves[name] = ranking(actual, values, np.asarray(labels), maxima)
-        histograms[name] = distribution(actual, values)
+        # Validation thresholds stay on the original raw scale.
+        metrics = {}
         for q, threshold in thresholds[name].items():
             stats = segmentation(actual, values > threshold)
             sensitivity.append({"method": name, "quantile": q, "threshold": threshold, **stats})
             if q == quantile:
                 metrics.update({"threshold": threshold, **stats})
-        results[name] = {**metrics, **timing[name]}
+        values = normalize(values, saved.limits[name])
+        maxima = normalize(maxima, saved.limits[name])
+        continuous, curves[name] = ranking(actual, values, np.asarray(labels), maxima)
+        histograms[name] = distribution(actual, values)
+        results[name] = {**continuous, **metrics, **timing[name]}
         del values
 
     _json(folder / "metrics.json", results)
@@ -246,26 +294,31 @@ def _test(
 def evaluate(
     experiment_dir: str | Path, data_dir: str | Path,
     checkpoint: str = "best_checkpoint.pt", output_dir: str | Path | None = None,
+    settings: Evaluation | None = None,
 ) -> dict:
     """Fit on train, calibrate on validation, then compare both methods on test."""
     experiment = Path(experiment_dir)
     folder = Path(output_dir) if output_dir else experiment / "evaluation"
+    if (folder / "scores_manifest.json").exists() or (folder / "metrics.json").exists():
+        raise FileExistsError("Use a new output directory or evaluate_saved() for a CPU replay")
     figures = folder / "figures"
     figures.mkdir(parents=True, exist_ok=True)
-    run = Comparison(experiment, Path(data_dir), checkpoint)
+    run = Comparison(experiment, Path(data_dir), checkpoint, settings)
     _json(folder / "run.json", {"checkpoint": checkpoint, "split_digest": run.digest})
     (folder / "evaluation_config.yaml").write_text(
         yaml.safe_dump(run.config.model_dump(), sort_keys=False), encoding="utf-8"
     )
     counts = run.jepa.coverage.view(run.config.grid_size, -1).cpu().numpy()
-    coverage_figure(counts).savefig(figures / "mask_coverage.png", dpi=300)
+    np.save(folder / "coverage.npy", counts)
     fit_seconds = run.fit_baseline(folder)
     timing = run.benchmark()
     timing["K-Means"]["fit_seconds"] = fit_seconds
     timing["JEPA"]["fit_seconds"] = None
-    thresholds = run.thresholds()
+    _json(folder / "timing.json", timing)
+    thresholds = run.thresholds(folder)
     _json(folder / "thresholds.json", thresholds)
 
     # Even the test directory is opened only after the thresholds are saved.
     test = test_dataset(run.config, data_dir, run.train_paths + run.val_paths)
-    return _test(run, test, folder, thresholds, timing)
+    _save_scores(run, test, folder)
+    return _report(folder, folder)

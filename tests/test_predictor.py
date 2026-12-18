@@ -57,7 +57,7 @@ def test_custom_pipeline(tmp_path: Path) -> None:
     path.write_text(yaml.safe_dump(data), encoding="utf-8")
     cfg = load_config(path)
     torch.manual_seed(cfg.training.seed)
-    transform = make_transforms(train=False, **cfg.data.model_dump())
+    transform = make_transforms(train=False, **cfg.data.transform_kwargs())
     batch = [transform(Image.new("L", (90, 80), v)) for v in (0, 100, 255)]
     assert batch[2].eq(1).all()
     collator = MaskCollator(cfg.data.crop_size, **cfg.mask.model_dump(), seed=cfg.training.seed)

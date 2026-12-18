@@ -8,7 +8,7 @@ from torch import Tensor
 from torch.utils.data import Dataset
 
 from src.config import Config
-from src.data.dataset import IMAGE_EXTENSIONS, _patient_id, build_dataloaders
+from src.data.dataset import bmad_groups, build_dataloaders, describe, image_paths, patient_id
 from src.data.transforms import crop_box, make_transforms
 from src.training.train import _split_digest
 
@@ -39,11 +39,13 @@ class EvaluationDataset(Dataset):
     """Read deterministic slices and optional original-resolution annotations."""
 
     def __init__(
-        self, config: Config, paths: list[Path], annotations: dict[Path, Path] | None = None
+        self, config: Config, paths: list[Path], annotations: dict[Path, Path] | None = None,
+        *, tumor_paths: list[Path] | None = None,
     ) -> None:
         self.paths = paths
         self.annotations = annotations or {}
-        self.transform = make_transforms(train=False, **config.data.model_dump())
+        self.tumors = set(self.annotations if tumor_paths is None else tumor_paths)
+        self.transform = make_transforms(train=False, **config.data.transform_kwargs())
         self.margin = config.data.count_border_pixels
 
     def __len__(self) -> int:
@@ -55,8 +57,8 @@ class EvaluationDataset(Dataset):
             box = crop_box(image, self.margin)
             tensor = self.transform(image)
             original = np.array(image)
-        label = int(path in self.annotations)
-        if label:
+        label = int(path in self.tumors)
+        if path in self.annotations:
             with Image.open(self.annotations[path]) as annotation:
                 mask = np.array(annotation) != 0
                 if mask.ndim == 3:
@@ -71,34 +73,46 @@ class EvaluationDataset(Dataset):
 def test_dataset(
     config: Config, data_dir: str | Path, normal_pool: list[Path] | None = None
 ) -> EvaluationDataset:
-    """Pair tumor slices using MedIAnomaly's flair-to-seg filename convention."""
+    """Keep official BMAD classes and the MedIAnomaly flair-to-seg convention."""
+    dataset = config.data.dataset
     root = Path(data_dir) / "test"
-    groups = []
-    for folder in ("normal", "tumor"):
-        paths = sorted(
-            p for p in (root / folder).iterdir()
-            if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
-        )
-        if not paths:
-            raise ValueError(f"No test images in {folder}")
-        groups.append(paths)
-    normal, tumor = groups
+    if dataset == "bmad":
+        normal, tumor = bmad_groups(Path(data_dir), "test")
+        patients = describe(normal, dataset, "test/good") | describe(tumor, dataset, "test/Ungood")
+        valid = bmad_groups(Path(data_dir), "valid")
+        valid_ids = {patient_id(p, dataset) for group in valid for p in group}
+        overlap = patients & valid_ids
+        if overlap:
+            warnings.warn(
+                f"BMAD validation/test patient overlap: {len(overlap)}. Official splits retained.",
+                stacklevel=2,
+            )
+        annotations = {}
+        for group in (normal, tumor):
+            folder = group[0].parent.parent / "label"
+            names = {p.name for p in folder.iterdir() if p.is_file()}
+            for path in group:
+                if path.name not in names:
+                    raise FileNotFoundError(folder / path.name)
+                annotations[path] = folder / path.name
+    else:
+        normal, tumor = image_paths(root / "normal"), image_paths(root / "tumor")
+        patients = describe(normal, dataset, "test/normal") | describe(tumor, dataset, "test/tumor")
+        test_names = {p.name for p in normal + tumor}
+        if any(p.name in test_names or patient_id(p, dataset) in patients for p in normal_pool or []):
+            raise ValueError("Test slice or patient overlaps the training/validation pool")
+        if any(patient_id(p, dataset) is None for p in normal + tumor):
+            warnings.warn("Unknown test patient IDs. Patient separation cannot be guaranteed.", stacklevel=2)
+        annotations = {}
+        for path in tumor:
+            annotation = root / "annotation" / path.name.replace("flair", "seg")
+            if not annotation.is_file():
+                raise FileNotFoundError(annotation)
+            annotations[path] = annotation
+
     paths = normal + tumor
     if len({p.name for p in paths}) != len(paths):
         raise ValueError("Duplicate slice names across test classes")
-    seen = {p.name for p in normal_pool or []}
-    patients = {_patient_id(p) for p in normal_pool or []} - {None}
-    if any(p.name in seen or _patient_id(p) in patients for p in paths):
-        raise ValueError("Test slice or patient overlaps the training/validation pool")
-    if any(_patient_id(p) is None for p in paths):
-        warnings.warn("Unknown test patient IDs. Patient separation cannot be guaranteed.", stacklevel=2)
-
-    annotations = {}
-    for path in tumor:
-        annotation = root / "annotation" / path.name.replace("flair", "seg")
-        if not annotation.is_file():
-            raise FileNotFoundError(annotation)
-        annotations[path] = annotation
-    if len(set(annotations.values())) != len(tumor):
-        raise ValueError("Multiple tumor slices point to the same annotation")
-    return EvaluationDataset(config, paths, annotations)
+    if len(set(annotations.values())) != len(annotations):
+        raise ValueError("Multiple slices point to the same annotation")
+    return EvaluationDataset(config, paths, annotations, tumor_paths=tumor)

@@ -24,7 +24,7 @@ def segmentation(truth: np.ndarray, predicted: np.ndarray) -> dict[str, float | 
         "precision": tp / selected if selected else 0.0,
         "recall": tp / positives if positives else 0.0,
         "fpr": fp / negatives if negatives else 0.0,
-        "fp": fp, "fn": fn,
+        "tp": tp, "tn": negatives - fp, "fp": fp, "fn": fn,
     }
 
 

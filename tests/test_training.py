@@ -16,6 +16,7 @@ from src.training.optim import build_optimizer, update_schedules
 def config() -> Config:
     """Use a tiny grid and two epochs for offline CPU tests."""
     data = load_config().model_dump()
+    data["data"]["dataset"] = "medianomaly"
     data["data"]["crop_size"] = 64
     data["mask"].update(patch_size=8, num_pred_masks=2)
     data["predictor"].update(embed_dim=32, num_heads=4, dropout=0.1)

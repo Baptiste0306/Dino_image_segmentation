@@ -1,6 +1,10 @@
 # Byte-compiled / optimized / DLL files
 /data/
 /evaluation/
+evaluation_*/
+**/anomaly_maps/
+normalization.json
+scores_manifest.json
 **/evaluation/figures/
 **/evaluation/anomaly_maps/
 **/evaluation/evaluation_config.yaml
@@ -10,6 +14,7 @@
 *.npz
 *.dat
 BraTS2021/
+BraTS2021_slice/
 *.png
 *.jpg
 *.jpeg

@@ -34,8 +34,11 @@ class BraTSDataset(Dataset):
             return self.transform(image)
 
 
-def _patient_id(path: Path) -> str | None:
-    """Recognize BraTS2021_01234_flair_80 and explicit patient/case IDs."""
+def patient_id(path: Path, dataset: str) -> str | None:
+    """Keep BMAD patient prefixes intact and preserve MedIAnomaly grouping."""
+    if dataset == "bmad":
+        match = re.fullmatch(r"(\d+)_\d+", path.stem)
+        return match[1] if match else None
     match = re.search(
         r"(?:^|[_-])(?:brats2021[_-]|brats(?!2021)[_-]?|patient[_-]?|case[_-]?)(\d+)(?:[_-]|$)",
         path.stem, re.IGNORECASE,
@@ -43,13 +46,41 @@ def _patient_id(path: Path) -> str | None:
     return str(int(match[1])) if match else None
 
 
-def _split(folder: Path, ratio: float, seed: int) -> tuple[list[Path], list[Path]]:
-    """Shuffle patient groups, falling back to slices only for unknown IDs."""
+def image_paths(folder: Path) -> list[Path]:
+    """List slices in a stable order without decoding any images."""
     paths = sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)
+    if not paths:
+        raise ValueError(f"No images in {folder}")
+    return paths
+
+
+def describe(paths: list[Path], dataset: str, group: str) -> set[str]:
+    """Print slice and distinct patient counts without exposing patient names."""
+    ids = [patient_id(path, dataset) for path in paths]
+    patients = {value for value in ids if value is not None}
+    print(f"{dataset} {group} | slices={len(paths)} | patients={len(patients)} | unknown_ids={ids.count(None)}")
+    if dataset == "bmad" and None in ids:
+        warnings.warn(f"Unknown patient IDs in {group}. Overlap checks are incomplete.", stacklevel=2)
+    return patients
+
+
+def bmad_groups(root: Path, split: str) -> tuple[list[Path], list[Path]]:
+    """Respect the case-sensitive class names in both official evaluation splits."""
+    folder = root / split
+    names = {p.name for p in folder.iterdir() if p.is_dir()}
+    for name in ("good", "Ungood"):
+        if name not in names:
+            raise FileNotFoundError(folder / name)
+    return image_paths(folder / "good" / "img"), image_paths(folder / "Ungood" / "img")
+
+
+def _split(folder: Path, ratio: float, seed: int) -> tuple[list[Path], list[Path]]:
+    """Shuffle MedIAnomaly patient groups, falling back to slices for unknown IDs."""
+    paths = image_paths(folder)
     groups = defaultdict(list)
     unknown = 0
     for path in paths:
-        patient = _patient_id(path)
+        patient = patient_id(path, "medianomaly")
         if patient is None:
             unknown += 1
         groups[patient if patient is not None else path].append(path)
@@ -78,10 +109,21 @@ class _ValidationLoader(DataLoader):
 
 
 def build_dataloaders(config: Config, data_dir: str | Path) -> tuple[DataLoader, DataLoader]:
-    """Use only the normal training directory for both subsets."""
+    """Use only normal slices for training and checkpoint selection."""
     cfg = config.training
-    train, val = _split(Path(data_dir) / "train", cfg.validation_ratio, cfg.seed)
-    data = config.data.model_dump()
+    root = Path(data_dir)
+    dataset = config.data.dataset
+    if dataset == "bmad":
+        train = image_paths(root / "train" / "good")
+        val, abnormal = bmad_groups(root, "valid")
+        describe(train, dataset, "train/good")
+        describe(val, dataset, "valid/good")
+        describe(abnormal, dataset, "valid/Ungood (excluded)")
+    else:
+        train, val = _split(root / "train", cfg.validation_ratio, cfg.seed)
+        describe(train, dataset, "train/normal")
+        describe(val, dataset, "valid/normal")
+    data = config.data.transform_kwargs()
     mask = config.mask.model_dump()
     options = dict(
         batch_size=cfg.batch_size,

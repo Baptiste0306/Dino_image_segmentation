@@ -1,0 +1,94 @@
+from pathlib import Path
+
+import pytest
+import torch
+from PIL import Image
+from pydantic import ValidationError
+
+from src.config import Config, load_config
+from src.data.dataset import build_dataloaders, patient_id
+from src.evaluation.data import test_dataset as read_test, training_paths
+from src.training.train import _split_digest
+
+
+@pytest.fixture
+def bmad(tmp_path: Path) -> Path:
+    """Two slices per patient, with one patient shared by valid and test."""
+    root = tmp_path / "BraTS2021_slice"
+    for folder, patient, start in [
+        ("train/good", "00001", 10),
+        ("valid/good", "00002", 60),
+        ("valid/Ungood", "00003", 40),
+        ("test/good", "00004", 20),
+        ("test/Ungood", "00002", 70),
+    ]:
+        base = root / folder
+        images = base if folder.startswith("train") else base / "img"
+        images.mkdir(parents=True)
+        for i in (start, start + 1):
+            name = f"{patient}_{i}.png"
+            Image.new("L", (24, 30), i).save(images / name)
+            if images != base:
+                (base / "label").mkdir(exist_ok=True)
+                mask = Image.new("L", (24, 30))
+                if "Ungood" in folder:
+                    mask.putpixel((i % 24, 5), 255)
+                mask.save(base / "label" / name)
+    return root
+
+
+def test_dataset_config() -> None:
+    """A missing dataset field means MedIAnomaly in saved configurations."""
+    snapshot = load_config().model_dump()
+    del snapshot["data"]["dataset"]
+    assert Config.model_validate(snapshot).data.dataset == "medianomaly"
+    snapshot["data"]["dataset"] = "other"
+    with pytest.raises(ValidationError):
+        Config.model_validate(snapshot)
+
+
+def test_bmad_splits(bmad: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """The validation ratio must never repartition official BMAD files."""
+    config = load_config()
+    config.data.dataset = "bmad"
+    config.training.num_workers = 0
+    config.training.validation_ratio = 0.9
+    train, val = build_dataloaders(config, bmad)
+    assert patient_id(Path("00002_60.png"), "bmad") == "00002"
+    assert [p.name for p in train.dataset.paths] == ["00001_10.png", "00001_11.png"]
+    assert [p.name for p in val.dataset.paths] == ["00002_60.png", "00002_61.png"]
+    assert training_paths(config, bmad, _split_digest(train, val)) == (
+        train.dataset.paths, val.dataset.paths,
+    )
+    assert torch.equal(next(iter(val))[0], next(iter(val))[0])
+    with pytest.warns(UserWarning, match="validation/test patient overlap: 1"):
+        test = read_test(config, bmad, train.dataset.paths + val.dataset.paths)
+    assert [sample.label for sample in test] == [0, 0, 1, 1]
+    assert not test[0].mask.any()
+    assert test[2].mask[5, 70 % 24] and test[3].mask[5, 71 % 24]
+    assert test[2].image.shape == val.dataset[0].shape
+    assert all(p.name == mask.name for p, mask in test.annotations.items())
+    output = capsys.readouterr().out
+    for group in ("train/good", "valid/good", "valid/Ungood", "test/good", "test/Ungood"):
+        assert group in output
+    assert "slices=2 | patients=1" in output
+
+
+def test_bmad_missing_label(bmad: Path) -> None:
+    """Reject missing pairs even if the number of files is unchanged."""
+    cfg = load_config()
+    cfg.data.dataset = "bmad"
+    path = bmad / "test/good/label/00004_20.png"
+    path.rename(path.with_name("unrelated.png"))
+    with pytest.warns(UserWarning, match="validation/test"), pytest.raises(FileNotFoundError):
+        read_test(cfg, bmad)
+
+
+def test_bmad_case(bmad: Path) -> None:
+    """Require the official capital U even on case-insensitive filesystems."""
+    cfg = load_config()
+    cfg.data.dataset = "bmad"
+    folder = bmad / "valid/Ungood"
+    folder.rename(folder.with_name("wrong")).rename(folder.with_name("ungood"))
+    with pytest.raises(FileNotFoundError, match="Ungood"):
+        build_dataloaders(cfg, bmad)

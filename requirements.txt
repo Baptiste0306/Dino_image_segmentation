@@ -9,4 +9,5 @@ matplotlib
 numpy
 scipy
 scikit-learn
+ipywidgets>=8
 pytest

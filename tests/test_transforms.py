@@ -5,7 +5,7 @@ from PIL import Image
 from src.config import load_config
 from src.data.transforms import crop_box, make_transforms
 
-DATA = load_config().data.model_dump()
+DATA = load_config().data.transform_kwargs()
 
 
 @pytest.mark.parametrize("mode, color", [("L", 128), ("RGB", (0, 80, 255)), ("L", 0)])
