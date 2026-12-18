@@ -1,0 +1,55 @@
+data:
+  crop_size: 224
+  crop_scale: [0.8, 1.0]
+  count_border_pixels: 2
+  mean: [0.485, 0.456, 0.406]
+  std: [0.229, 0.224, 0.225]
+
+mask:
+  patch_size: 16
+  num_enc_masks: 1
+  num_pred_masks: 4
+  enc_mask_scale: [0.85, 1.0]
+  enc_mask_aspect_ratio: [1.0, 1.0]
+  pred_mask_scale: [0.15, 0.2]
+  pred_mask_aspect_ratio: [0.75, 1.5]
+  allow_overlap: false
+  enc_min_keep: 10
+  max_attempts: 20
+
+encoder:
+  model_name: facebook/dinov3-vits16-pretrain-lvd1689m
+  freeze: true
+
+predictor:
+  embed_dim: 384
+  depth: 2
+  num_heads: 16
+  mlp_ratio: 4
+  dropout: 0.0
+  init_std: 0.02
+  layer_norm_eps: 1.0e-6
+
+training:
+  seed: 42
+  batch_size: 32
+  num_epochs: 20
+  num_workers: 2
+  pin_memory: true
+  validation_ratio: 0.1
+  optimizer: AdamW
+  loss: smooth_l1
+  patience: 20
+  mixed_precision: auto
+
+  learning_rate:
+    start: 0.0002
+    peak: 0.001
+    final: 0.000001
+    warmup_epochs: 3
+    scheduler: cosine
+
+  weight_decay:
+    start: 0.04
+    final: 0.4
+    scheduler: cosine

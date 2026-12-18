@@ -1,0 +1,9 @@
+torch>=2.6
+torchvision
+transformers==5.27.1
+pillow
+pyyaml
+pydantic>=2
+tqdm
+matplotlib
+pytest
