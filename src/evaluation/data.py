@@ -9,7 +9,7 @@ from torch.utils.data import Dataset
 
 from src.config import Config
 from src.data.dataset import bmad_groups, build_dataloaders, describe, image_paths, patient_id
-from src.data.transforms import crop_box, make_transforms
+from src.data.transforms import crop_box, drop_alpha, make_transforms
 from src.training.train import _split_digest
 
 
@@ -53,14 +53,17 @@ class EvaluationDataset(Dataset):
 
     def __getitem__(self, index: int) -> Slice:
         path = self.paths[index]
-        with Image.open(path) as image:
+        with Image.open(path) as source:
+            image = drop_alpha(source)
             box = crop_box(image, self.margin)
             tensor = self.transform(image)
             original = np.array(image)
         label = int(path in self.tumors)
         if path in self.annotations:
             with Image.open(self.annotations[path]) as annotation:
-                mask = np.array(annotation) != 0
+                # Only intensity channels can mark a lesion, never opacity.
+                pixels = annotation.convert("L") if annotation.mode == "LA" else drop_alpha(annotation)
+                mask = np.array(pixels) != 0
                 if mask.ndim == 3:
                     mask = mask[:, :, :3].any(axis=2)
             if mask.shape != original.shape[:2]:

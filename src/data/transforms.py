@@ -4,10 +4,16 @@ from PIL import Image
 from torchvision import transforms
 
 
+def drop_alpha(image: Image.Image) -> Image.Image:
+    """Discard BMAD transparency without blending it into the MRI intensities."""
+    return image.convert("RGB") if image.mode == "RGBA" else image
+
+
 def crop_box(image: Image.Image, margin: int = 2) -> tuple[int, int, int, int]:
     """Return the bounds of non-black pixels with a margin on each side."""
+    image = drop_alpha(image)
     if image.mode not in ("L", "RGB"):
-        raise ValueError(f"Expected an 8-bit L or RGB image, got {image.mode}")
+        raise ValueError(f"Expected an 8-bit L, RGB or RGBA image, got {image.mode}")
     if margin < 0:
         raise ValueError("The crop margin must be non-negative")
 

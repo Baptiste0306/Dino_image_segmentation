@@ -7,7 +7,9 @@ from pydantic import ValidationError
 
 from src.config import Config, load_config
 from src.data.dataset import build_dataloaders, patient_id
+from src.data.transforms import crop_box, make_transforms
 from src.evaluation.data import test_dataset as read_test, training_paths
+from src.inference.anomaly_maps import foreground
 from src.training.train import _split_digest
 
 
@@ -92,3 +94,34 @@ def test_bmad_case(bmad: Path) -> None:
     folder.rename(folder.with_name("wrong")).rename(folder.with_name("ungood"))
     with pytest.raises(FileNotFoundError, match="Ungood"):
         build_dataloaders(cfg, bmad)
+
+
+def test_bmad_rgba(bmad: Path) -> None:
+    """Opaque black must stay background and transparent RGB data must survive."""
+    config = load_config()
+    config.data.dataset = "bmad"
+    image = Image.new("RGBA", (24, 30), (0, 0, 0, 255))
+    image.paste((50, 80, 120, 0), (5, 6, 15, 20))
+    rgb = image.convert("RGB")
+    assert crop_box(image) == crop_box(rgb) == (3, 4, 17, 22)
+    train = make_transforms(train=True, **config.data.transform_kwargs())
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        actual = train(image)
+        torch.manual_seed(42)
+        assert torch.equal(actual, train(rgb))
+
+    name = "00002_70.png"
+    folder = bmad / "test/Ungood"
+    image.save(folder / "img" / name)
+    mask = Image.new("RGBA", image.size, (0, 0, 0, 255))
+    mask.putpixel((8, 9), (255, 0, 0, 0))
+    mask.save(folder / "label" / name)
+    with pytest.warns(UserWarning, match="validation/test"):
+        dataset = read_test(config, bmad)
+    sample = dataset[2]
+    assert sample.original.shape == (30, 24, 3)
+    assert sample.box == crop_box(rgb)
+    assert torch.equal(sample.image, dataset.transform(rgb))
+    assert foreground(sample.original, True).sum() == 140
+    assert sample.mask.sum() == 1 and sample.mask[9, 8]

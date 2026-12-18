@@ -10,7 +10,7 @@ def foreground(original: np.ndarray, exclude_background: bool) -> np.ndarray:
     """Use raw intensity only to exclude exact black background pixels."""
     if not exclude_background:
         return np.ones(original.shape[:2], dtype=bool)
-    return original.any(axis=2) if original.ndim == 3 else original != 0
+    return original[:, :, :3].any(axis=2) if original.ndim == 3 else original != 0
 
 
 def restore_map(
