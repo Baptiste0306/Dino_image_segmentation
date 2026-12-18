@@ -53,3 +53,29 @@ training:
     start: 0.04
     final: 0.4
     scheduler: cosine
+
+evaluation:
+  batch_size: 8
+  kmeans:
+    n_clusters: 64
+    batch_size: 4096
+    max_iter: 100
+    n_init: 3
+    random_state: 42
+  jepa:
+    num_masks: 30
+    mask_height: 6
+    mask_width: 6
+    masks_per_batch: 2
+    seed: 42
+    distance: l2
+    aggregation: mean
+  postprocessing:
+    interpolation: bilinear
+    gaussian_sigma: 4.0
+    exclude_background: true
+  calibration:
+    threshold_quantile: 0.99
+    sensitivity_quantiles: [0.95, 0.975, 0.99, 0.995, 0.999]
+  save_anomaly_maps: false
+  num_visualizations: 10

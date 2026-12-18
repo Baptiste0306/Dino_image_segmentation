@@ -6,4 +6,7 @@ pyyaml
 pydantic>=2
 tqdm
 matplotlib
+numpy
+scipy
+scikit-learn
 pytest

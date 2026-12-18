@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
 import yaml
 from pydantic import (
@@ -92,12 +92,61 @@ class Training(Settings):
         return self
 
 
+class KMeansSettings(Settings):
+    n_clusters: PositiveInt
+    batch_size: PositiveInt
+    max_iter: PositiveInt
+    n_init: PositiveInt
+    random_state: NonNegativeInt
+
+
+class JEPASettings(Settings):
+    num_masks: PositiveInt
+    mask_height: PositiveInt
+    mask_width: PositiveInt
+    masks_per_batch: PositiveInt
+    seed: NonNegativeInt
+    distance: Literal["l2"]
+    aggregation: Literal["mean"]
+
+
+class Postprocessing(Settings):
+    interpolation: Literal["bilinear"]
+    gaussian_sigma: NonNegativeFloat
+    exclude_background: StrictBool
+
+
+Quantile = Annotated[float, Field(gt=0, lt=1)]
+
+
+class Calibration(Settings):
+    threshold_quantile: Quantile
+    sensitivity_quantiles: list[Quantile] = Field(min_length=1)
+
+
+class Evaluation(Settings):
+    batch_size: PositiveInt
+    kmeans: KMeansSettings
+    jepa: JEPASettings
+    postprocessing: Postprocessing
+    calibration: Calibration
+    save_anomaly_maps: StrictBool
+    num_visualizations: PositiveInt
+
+
+def _default_evaluation() -> Evaluation:
+    """Supply current evaluation settings for older training experiments."""
+    defaults = yaml.safe_load(DEFAULT_PATH.read_text(encoding="utf-8"))
+    return Evaluation.model_validate(defaults["evaluation"])
+
+
 class Config(Settings):
     data: Data
     mask: Mask
     encoder: Encoder
     predictor: Predictor
     training: Training
+    evaluation: Evaluation = Field(default_factory=_default_evaluation)
 
     @property
     def grid_size(self) -> int:

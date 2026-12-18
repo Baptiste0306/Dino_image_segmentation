@@ -1,0 +1,271 @@
+import csv
+import hashlib
+import json
+from collections.abc import Iterator
+from pathlib import Path
+from time import perf_counter
+
+import numpy as np
+import torch
+import yaml
+from torch.utils.data import DataLoader
+from tqdm.auto import tqdm
+
+from src.baselines.kmeans import KMeansAnomalyDetector
+from src.config import Config, load_config
+from src.data.dataset import BraTSDataset
+from src.data.transforms import make_transforms
+from src.evaluation.data import EvaluationDataset, Slice, test_dataset, training_paths
+from src.evaluation.metrics import calibrate, ranking, segmentation
+from src.evaluation.visualization import (
+    METHODS, comparison, coverage_figure, distribution, plot_results, select_examples,
+)
+from src.inference.anomaly_maps import foreground, restore_map
+from src.inference.jepa import JEPAInference
+from src.training.train import build_models
+
+
+def _csv(path: Path, rows: list[dict]) -> None:
+    """Save a table with a stable header."""
+    with path.open("w", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(file, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def _json(path: Path, values: dict) -> None:
+    path.write_text(json.dumps(values, indent=2, allow_nan=False), encoding="utf-8")
+
+
+def _sync(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+class Comparison:
+    """Share one backbone, one verified split and fixed masks across methods."""
+
+    def __init__(self, experiment_dir: Path, data_dir: Path, checkpoint: str) -> None:
+        config = load_config(experiment_dir / "config.yaml")
+        state = torch.load(experiment_dir / checkpoint, map_location="cpu", weights_only=True)
+        saved = Config.model_validate(state["config"])
+        if saved.model_dump(exclude={"evaluation"}) != config.model_dump(exclude={"evaluation"}):
+            raise ValueError("Experiment and checkpoint training settings differ")
+        if state["backbone"] != config.encoder.model_name:
+            raise ValueError("Backbone reference differs from checkpoint")
+        self.config = config
+        self.settings = config.evaluation
+        self.digest = state["split_digest"]
+        self.train_paths, self.val_paths = training_paths(config, data_dir, self.digest)
+        self.validation = EvaluationDataset(config, self.val_paths)
+        self.encoder, self.predictor = build_models(config)
+        self.predictor.load_state_dict(state["predictor"])
+        self.predictor.eval()
+        self.encoder.eval()
+        self.device = next(self.encoder.parameters()).device
+        self.jepa = JEPAInference(config.grid_size, self.settings.jepa, self.device)
+
+    def fit_baseline(self, folder: Path) -> float:
+        """Reuse only centroids from the same split, backbone, transforms and fit settings."""
+        cfg = self.settings.kmeans
+        signature = {
+            "split": self.digest, "model": self.config.encoder.model_name,
+            "revision": getattr(self.encoder.backbone.config, "_commit_hash", None),
+            "data": self.config.data.model_dump(), "kmeans": cfg.model_dump(),
+        }
+        key = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
+        cache = folder / "kmeans_centroids.npy"
+        metadata = folder / "kmeans_cache.json"
+        if cache.exists() and metadata.exists():
+            info = json.loads(metadata.read_text(encoding="utf-8"))
+            if info["key"] == key:
+                centers = np.load(cache, allow_pickle=False)
+                if centers.shape != (cfg.n_clusters, self.encoder.output_dim) or not np.isfinite(centers).all():
+                    raise ValueError("Invalid cached K-Means centers")
+                self.kmeans = KMeansAnomalyDetector(torch.from_numpy(centers).to(self.device))
+                return info["fit_seconds"]
+
+        transform = make_transforms(train=False, **self.config.data.model_dump())
+        loader = DataLoader(BraTSDataset(self.train_paths, transform), batch_size=self.settings.batch_size)
+        _sync(self.device)
+        start = perf_counter()
+        self.kmeans = KMeansAnomalyDetector.fit(self.encoder, loader, self.config.grid_size, cfg)
+        _sync(self.device)
+        seconds = perf_counter() - start
+        # A partial write must never be treated as a reusable fit.
+        metadata.unlink(missing_ok=True)
+        np.save(cache, self.kmeans.centroids.cpu().numpy())
+        _json(metadata, {"key": key, "fit_seconds": seconds})
+        return seconds
+
+    @torch.inference_mode()
+    def maps(self, batch: list[Slice], methods: tuple[str, ...] = METHODS) -> list[tuple[np.ndarray, dict[str, np.ndarray]]]:
+        """Run the full encoder once, including when both methods are requested."""
+        images = torch.stack([item.image for item in batch]).to(self.device)
+        full = self.encoder(images)
+        grids = {}
+        if "K-Means" in methods:
+            grids["K-Means"] = self.kmeans.score(full).cpu()
+        if "JEPA" in methods:
+            grids["JEPA"] = self.jepa.score(images, full, self.encoder, self.predictor).cpu()
+        post = self.settings.postprocessing
+        results = []
+        for i, item in enumerate(batch):
+            roi = foreground(item.original, post.exclude_background)
+            if not roi.any():
+                raise ValueError(f"Empty foreground in {item.name}")
+            maps = {key: restore_map(grid[i], item.box, roi, post) for key, grid in grids.items()}
+            if not all(np.isfinite(value).all() for value in maps.values()):
+                raise FloatingPointError(f"Non-finite score in {item.name}")
+            results.append((roi, maps))
+        return results
+
+    def batches(self, dataset: EvaluationDataset, desc: str) -> Iterator[tuple[Slice, np.ndarray, dict[str, np.ndarray]]]:
+        """Keep original geometries separate when image sizes differ."""
+        loader = DataLoader(dataset, batch_size=self.settings.batch_size, collate_fn=list)
+        for batch in tqdm(loader, desc=desc):
+            for item, (roi, maps) in zip(batch, self.maps(batch)):
+                yield item, roi, maps
+
+    def thresholds(self) -> dict[str, dict[float, float]]:
+        """Calibrate exclusively on the normal validation split."""
+        scores = {name: [] for name in METHODS}
+        for _, roi, maps in self.batches(self.validation, "Calibration"):
+            for name in METHODS:
+                scores[name].append(maps[name][roi])
+        return {name: calibrate(np.concatenate(values), self.settings.calibration)
+                for name, values in scores.items()}
+
+    def benchmark(self) -> dict[str, dict]:
+        """Time each standalone method including transfer, backbone and restoration."""
+        loader = DataLoader(self.validation, batch_size=self.settings.batch_size, collate_fn=list)
+        batch = next(iter(loader))
+        results = {}
+        for name in METHODS:
+            self.maps(batch, (name,))
+            _sync(self.device)
+            if self.device.type == "cuda":
+                torch.cuda.reset_peak_memory_stats(self.device)
+            start = perf_counter()
+            repeats = 3
+            for _ in range(repeats):
+                self.maps(batch, (name,))
+            _sync(self.device)
+            duration = (perf_counter() - start) / (len(batch) * repeats)
+            results[name] = {
+                "seconds_per_image": duration, "images_per_second": 1 / duration,
+                "peak_gpu_mib": torch.cuda.max_memory_allocated(self.device) / 2**20
+                if self.device.type == "cuda" else None,
+            }
+        return results
+
+
+def preview(experiment_dir: str | Path, data_dir: str | Path, count: int = 2) -> dict:
+    """Smoke-test JEPA on normal validation images without fitting the baseline."""
+    run = Comparison(Path(experiment_dir), Path(data_dir), "best_checkpoint.pt")
+    items = [run.validation[i] for i in range(min(count, len(run.validation)))]
+    return {item.name: maps["JEPA"].shape for item, (_, maps) in zip(items, run.maps(items, ("JEPA",)))}
+
+
+def _test(
+    run: Comparison, dataset: EvaluationDataset, folder: Path,
+    thresholds: dict[str, dict[float, float]], timing: dict[str, dict],
+) -> dict:
+    """Collect test predictions once. No test statistic changes the operating point."""
+    settings = run.settings
+    figures = folder / "figures"
+    quantile = settings.calibration.threshold_quantile
+    cutoffs = {name: thresholds[name][quantile] for name in METHODS}
+    labels = [int(p in dataset.annotations) for p in dataset.paths]
+    selected = select_examples(labels, settings.num_visualizations, settings.jepa.seed)
+    examples, extremes = {}, {}
+    scores = {name: [] for name in METHODS}
+    truth, rows = [], []
+    if settings.save_anomaly_maps:
+        (folder / "anomaly_maps").mkdir(exist_ok=True)
+
+    for i, (item, roi, maps) in enumerate(run.batches(dataset, "Test")):
+        actual = item.mask[roi]
+        truth.append(actual)
+        if i in selected:
+            examples[i] = (item, maps)
+        if settings.save_anomaly_maps:
+            np.savez_compressed(folder / "anomaly_maps" / f"{item.name}.npz", **maps)
+        for name in METHODS:
+            values = maps[name][roi]
+            scores[name].append(values)
+            stats = segmentation(actual, values > cutoffs[name])
+            rows.append({"slice": item.name, "label": item.label, "method": name,
+                         "image_score": float(values.max()), **stats})
+            # Keep only the best/worst tumor and largest FP/FN examples in memory.
+            ranks = {}
+            if item.label:
+                ranks.update({"Best Dice": stats["dice"], "Worst Dice": -stats["dice"]})
+                if stats["fn"]:
+                    ranks["False negatives"] = stats["fn"]
+            elif stats["fp"]:
+                ranks["False positives"] = stats["fp"]
+            for category, rank in ranks.items():
+                key = f"{name}\n{category}"
+                if key not in extremes or rank > extremes[key][0]:
+                    extremes[key] = (rank, (item, maps))
+    _csv(folder / "per_image_metrics.csv", rows)
+
+    actual = np.concatenate(truth)
+    del truth
+    results, curves, histograms = {}, {}, {}
+    sensitivity = []
+    for name in METHODS:
+        arrays = scores.pop(name)
+        maxima = np.array([a.max() for a in arrays])
+        values = np.concatenate(arrays)
+        del arrays
+        metrics, curves[name] = ranking(actual, values, np.asarray(labels), maxima)
+        histograms[name] = distribution(actual, values)
+        for q, threshold in thresholds[name].items():
+            stats = segmentation(actual, values > threshold)
+            sensitivity.append({"method": name, "quantile": q, "threshold": threshold, **stats})
+            if q == quantile:
+                metrics.update({"threshold": threshold, **stats})
+        results[name] = {**metrics, **timing[name]}
+        del values
+
+    _json(folder / "metrics.json", results)
+    _csv(folder / "benchmark.csv", [{"method": key, **metrics} for key, metrics in results.items()])
+    _csv(folder / "sensitivity_analysis.csv", sensitivity)
+    plot_results(figures, curves, histograms, sensitivity)
+    random_rows = [
+        (f"Random #{i + 1}\n" + ("Tumor" if labels[i] else "Normal"), examples[i])
+        for i in selected
+    ]
+    comparison(random_rows, cutoffs, figures / "qualitative_comparison.png")
+    comparison([(k, v[1]) for k, v in extremes.items()], cutoffs, figures / "extremes_and_errors.png")
+    return results
+
+
+def evaluate(
+    experiment_dir: str | Path, data_dir: str | Path,
+    checkpoint: str = "best_checkpoint.pt", output_dir: str | Path | None = None,
+) -> dict:
+    """Fit on train, calibrate on validation, then compare both methods on test."""
+    experiment = Path(experiment_dir)
+    folder = Path(output_dir) if output_dir else experiment / "evaluation"
+    figures = folder / "figures"
+    figures.mkdir(parents=True, exist_ok=True)
+    run = Comparison(experiment, Path(data_dir), checkpoint)
+    _json(folder / "run.json", {"checkpoint": checkpoint, "split_digest": run.digest})
+    (folder / "evaluation_config.yaml").write_text(
+        yaml.safe_dump(run.config.model_dump(), sort_keys=False), encoding="utf-8"
+    )
+    counts = run.jepa.coverage.view(run.config.grid_size, -1).cpu().numpy()
+    coverage_figure(counts).savefig(figures / "mask_coverage.png", dpi=300)
+    fit_seconds = run.fit_baseline(folder)
+    timing = run.benchmark()
+    timing["K-Means"]["fit_seconds"] = fit_seconds
+    timing["JEPA"]["fit_seconds"] = None
+    thresholds = run.thresholds()
+    _json(folder / "thresholds.json", thresholds)
+
+    # Even the test directory is opened only after the thresholds are saved.
+    test = test_dataset(run.config, data_dir, run.train_paths + run.val_paths)
+    return _test(run, test, folder, thresholds, timing)

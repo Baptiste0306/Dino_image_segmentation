@@ -8,7 +8,9 @@ the surrounding tissue?
 embeddings. A randomly initialized JEPA predictor estimates the hidden
 embeddings. The training loop updates only the predictor and saves one
 checkpoint per completed epoch plus the best validation checkpoint.
-Tests use synthetic data. Real MRI training and evaluation remain unverified.
+The [evaluation pipeline](src/evaluation/evaluate.py) compares this predictor
+with global K-Means on the same frozen features. Tests use synthetic data.
+Real MRI training and evaluation remain unverified.
 
 ## Train on Colab
 
@@ -286,24 +288,124 @@ plt.axis("off")
 plt.show()
 ```
 
-## Data and evaluation protocol
+## Compare K-Means and JEPA
 
-We plan to use BraTS2021 slices from [MedIAnomaly](https://github.com/caiyu6666/MedIAnomaly)
-([data archive](https://zenodo.org/records/12677223)). The available files
-and split identifiers still need verification. A slice without a visible
-lesion can come from a patient with a tumor on another slice.
+**Primary endpoint: pooled pixel average precision (AP).** Does predicting
+a patch from its context localize tumors better than measuring its distance
+to normal embedding clusters? A high error is an anomaly hypothesis, not a
+clinical diagnosis. A patient with a tumor can have slices without visible
+lesions.
 
-- Check that patients do not appear in multiple splits wherever identifiers allow.
-- Reserve tumor annotations for evaluation. Never tune a threshold on the test set.
-- Compare scores directly with MADJEPA only if preprocessing, splits and
-  evaluation match its BMAD protocol.
-- Keep patient data and model checkpoints outside Git.
+Use [evaluation.ipynb](notebooks/evaluation.ipynb) in a fresh Colab session.
+The notebook needs the repository revision with the evaluation code, access
+to the same Hugging Face model, the extracted local data and the experiment's
+`config.yaml` and `best_checkpoint.pt`. No training session is required.
+For a local Python environment install `pip install -r requirements.txt`.
 
-## Future work
+```python
+from src.evaluation.evaluate import evaluate
 
-At evaluation time, we will compute the L2 distance between predicted and
-target embeddings for each hidden patch, then average errors at each
-position across repeated masks.
+results = evaluate(
+    experiment_dir="/content/drive/MyDrive/MADJEPA/experiment_01",
+    data_dir="/content/BraTS2021",
+    checkpoint="best_checkpoint.pt",
+    output_dir="/content/drive/MyDrive/MADJEPA/experiment_01/evaluation",
+)
+print(results)
+```
 
-The resulting map will highlight regions that were difficult to predict.
-Whether high errors correspond to tumors is the question to test.
+The checkpoint must have been chosen using training validation loss.
+Older experiment YAML files without an `evaluation` section inherit it from
+[the defaults](configs/default.yaml). To customize evaluation, copy that
+section into the experiment YAML and edit only its evaluation fields.
+Use a fresh output directory for each protocol. Never select settings
+based on test scores. If CUDA memory is limited, reduce
+`evaluation.jepa.masks_per_batch` or `evaluation.batch_size`.
+
+### Data and leakage controls
+
+The original training loaders reconstruct the split and its filename/order
+digest is compared with the checkpoint **before fitting**. The baseline
+uses only the training subset. Both cutoffs are written to `thresholds.json`
+before `evaluate()` opens the test folders. The optional notebook preflight
+checks filename pairs and image dimensions without computing predictions.
+
+The [MedIAnomaly loader](https://github.com/caiyu6666/MedIAnomaly/blob/main/reconstruction/dataloaders/dataload.py)
+pairs `test/tumor/*flair*.png` with `test/annotation/*seg*.png` by replacing
+`flair` with `seg`. Annotations are binarized at nonzero values in original
+coordinates. Slices from `test/normal/` have all-zero masks. Duplicate
+slice names, detected patient overlap, missing annotations and incompatible
+sizes stop evaluation. Unknown patient IDs generate a warning. Verify actual
+identifiers on Colab. The digest cannot detect changed image contents at
+the same path. Do not mix data versions.
+
+### Methods
+
+- **K-Means.** All 196 patch embeddings per normal training image enter
+  one global MiniBatchKMeans fit with 64 clusters. The temporary float32
+  matrix uses local disk (about 294 KiB per training slice at width 384).
+  There is no PCA, extra L2 normalization or background removal at fit time.
+  Each patch receives its Euclidean distance to the closest centroid.
+  `kmeans_centroids.npy` and `kmeans_cache.json` allow reuse for matching
+  settings, split and backbone. Remove both if image contents changed.
+- **JEPA.** Following [MADJEPA's random boxes](https://github.com/Sabina085/madjepa/blob/main/src/inference/generate_predictions_random_boxes.py)
+  and [BraTS configuration](https://github.com/Sabina085/madjepa/blob/main/configs/inference_anomaly_detection/BraTS2021_slice.yaml),
+  we average L2 prediction errors over 30 rectangles of 6 × 6 patches.
+  Unlike the [original sampler](https://github.com/Sabina085/madjepa/blob/main/src/utils/inference.py),
+  nine initial rectangles cover the full 14 × 14 grid, including its last
+  row and column. The remaining 21 origins are sampled without replacement.
+  Every validation and test slice uses the same rectangles. Context contains
+  every patch outside the current rectangle. Training masks are unchanged.
+- **Shared geometry.** Both methods reuse one full encoder pass per batch.
+  As in [MADJEPA's map construction](https://github.com/Sabina085/madjepa/blob/main/src/evaluation/build_anomaly_maps.py),
+  the patch map is resized bilinearly and placed back in the original slice.
+  We apply Gaussian smoothing with sigma 4 in original pixels and exclude
+  exactly black original pixels. Annotations never define the region of
+  interest (ROI). Empty ROIs are reported as errors. No per-image rescaling
+  is applied. Distillation and intensity baselines are outside this comparison.
+  MADJEPA's BMAD scores require matching data and evaluation protocols to
+  be directly comparable.
+
+### Metric conventions
+
+Each method has its own 99th percentile over **all normal validation ROI
+pixels** after postprocessing. Only scores strictly above this threshold
+are positive. The 95th, 97.5th, 99th, 99.5th and 99.9th percentiles also
+give an operating-point sensitivity analysis. Tied scores can make realized
+false-positive rates differ. No test threshold is used for deployment.
+
+- Pixel AP (step integral), AUROC and segmentation counts pool all test ROI
+  pixels, including normal images. Dice is `2TP / (2TP + FP + FN)` on global
+  counts, not an average of slice Dice. Precision, recall and false-positive
+  rate use denominators TP+FP, TP+FN and FP+TN. Undefined ratios return zero.
+  Two empty masks have Dice one. False positives on a normal slice lower
+  global Dice. Ranking requires both classes.
+- `oracle_test_dice` is the maximum pooled Dice along the test PR curve.
+  This retrospective upper bound never changes thresholds, masks or weights.
+- Image AP and AUROC use each slice's maximum ROI score and its folder
+  label. Pixel and image ranking metrics are independent of calibration.
+- Exact pooled ranking requires RAM proportional to test foreground pixels.
+  Lowering batch size controls model memory, not the final ranking arrays.
+- Timing uses the first validation batch with one warmup and three measured
+  repeats per method, synchronized on CUDA. It includes transfer, full
+  DINOv3 extraction, method-specific computation and map restoration. Disk
+  reads, image transforms, metrics and plotting are excluded. Peak CUDA
+  allocation includes resident models. K-Means fit time includes embedding
+  extraction and uses the original fit duration on cache hits.
+
+### Saved results
+
+`benchmark.csv` contains one row per method. `metrics.json`
+contains the same values. `per_image_metrics.csv` records slice labels,
+scores and segmentation errors. `sensitivity_analysis.csv` lists results at
+each calibrated quantile. `evaluation_config.yaml` and `run.json` identify
+the settings, checkpoint and split. When enabled, `anomaly_maps/` contains
+one compressed NumPy file per slice with both original-size maps.
+
+The 300 dpi figures include pixel PR and ROC, score densities, Dice against
+quantile, coverage and a seeded sample alternating normal and tumor slices.
+`extremes_and_errors.png` separately shows the highest and lowest tumor
+Dice per method and, when present, the largest false-positive counts on
+normal slices and false-negative counts on tumor slices. These are selected
+examples, not an estimate of typical performance. Keep all results and
+notebook outputs private. Clear notebook outputs before sharing code.

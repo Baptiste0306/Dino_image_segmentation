@@ -164,7 +164,9 @@ def load_checkpoint(
 ) -> dict[str, Any]:
     """Restore a completed epoch and the next training batch's random streams."""
     state = torch.load(path, map_location="cpu", weights_only=True)
-    if state["config"] != config.model_dump():
+    # Evaluation settings do not affect training or older checkpoints.
+    saved = Config.model_validate(state["config"])
+    if saved.model_dump(exclude={"evaluation"}) != config.model_dump(exclude={"evaluation"}):
         raise ValueError("Resume requires the original experiment configuration")
     if state["split_digest"] != split_digest or state["steps_per_epoch"] != len(loader):
         raise ValueError("The training or validation split has changed")

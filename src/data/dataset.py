@@ -15,6 +15,7 @@ from src.data.multiblock import MaskCollator
 from src.data.transforms import make_transforms
 
 Batch = tuple[Tensor, list[Tensor], list[Tensor]]
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
 
 
 class BraTSDataset(Dataset):
@@ -44,8 +45,7 @@ def _patient_id(path: Path) -> str | None:
 
 def _split(folder: Path, ratio: float, seed: int) -> tuple[list[Path], list[Path]]:
     """Shuffle patient groups, falling back to slices only for unknown IDs."""
-    extensions = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
-    paths = sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in extensions)
+    paths = sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)
     groups = defaultdict(list)
     unknown = 0
     for path in paths:
