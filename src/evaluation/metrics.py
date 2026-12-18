@@ -4,12 +4,12 @@ from sklearn.metrics import auc, average_precision_score, precision_recall_curve
 from src.config import Calibration
 
 
-def calibrate(values: np.ndarray, config: Calibration) -> dict[float, float]:
-    """Estimate all operating thresholds from pooled normal validation pixels."""
-    if not values.size or not np.isfinite(values).all():
-        raise ValueError("Calibration requires finite validation foreground scores")
+def calibrate(values: np.ndarray, config: Calibration, *, inplace: bool = False) -> dict[float, float]:
+    """Partition only disposable local arrays in place."""
+    if not values.size or not np.isfinite(values.min()) or not np.isfinite(values.max()):
+        raise ValueError("Calibration requires finite healthy foreground scores")
     quantiles = sorted({config.threshold_quantile, *config.sensitivity_quantiles})
-    return dict(zip(quantiles, np.quantile(values, quantiles).tolist()))
+    return dict(zip(quantiles, np.quantile(values, quantiles, overwrite_input=inplace).tolist()))
 
 
 def segmentation(truth: np.ndarray, predicted: np.ndarray) -> dict[str, float | int]:
@@ -19,12 +19,18 @@ def segmentation(truth: np.ndarray, predicted: np.ndarray) -> dict[str, float | 
     selected = int(predicted.sum())
     tp = int(np.count_nonzero(truth & predicted))
     fp, fn = selected - tp, positives - tp
+    return binary_metrics(negatives - fp, fp, fn, tp)
+
+
+def binary_metrics(tn: int, fp: int, fn: int, tp: int) -> dict[str, float | int]:
+    """Share the same empty-mask conventions across reports and exploration."""
+    positives, negatives, selected = tp + fn, tn + fp, tp + fp
     return {
         "dice": 2 * tp / (positives + selected) if positives + selected else 1.0,
         "precision": tp / selected if selected else 0.0,
         "recall": tp / positives if positives else 0.0,
         "fpr": fp / negatives if negatives else 0.0,
-        "tp": tp, "tn": negatives - fp, "fp": fp, "fn": fn,
+        "tp": tp, "tn": tn, "fp": fp, "fn": fn,
     }
 
 

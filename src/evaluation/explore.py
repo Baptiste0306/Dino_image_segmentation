@@ -3,19 +3,16 @@
 import numpy as np
 from sklearn.metrics import classification_report
 
-from src.evaluation.scores import SavedScores, normalize
+from src.evaluation.calibration import local_array, score_cutoffs
+from src.evaluation.metrics import binary_metrics
+from src.evaluation.scores import SavedScores
 
 
 def counts(matrix: np.ndarray) -> dict:
     """Summarize a confusion matrix with true classes in rows."""
-    tn, fp, fn, tp = map(int, matrix.ravel())
-    denominator = 2 * tp + fp + fn
-    return {
-        "TP": tp, "TN": tn, "FP": fp, "FN": fn,
-        "precision": tp / max(tp + fp, 1),
-        "recall": tp / max(tp + fn, 1),
-        "Dice": 2 * tp / denominator if denominator else 1.0,
-    }
+    stats = binary_metrics(*map(int, matrix.ravel()))
+    names = {"tp": "TP", "tn": "TN", "fp": "FP", "fn": "FN", "dice": "Dice"}
+    return {names.get(key, key): value for key, value in stats.items()}
 
 
 class Explorer:
@@ -25,42 +22,53 @@ class Explorer:
         self.saved = saved
         self.labels = np.array([item["label"] for item in saved.records])
         self.sorted_scores = {key: [] for key in saved.limits}
+        size = sum(r["height"] * r["width"] for r in saved.records)
+        storage = {name: local_array(size, np.float32) for name in saved.limits}
+        offset = 0
         for item in saved:
+            normal, tumor = item.roi & ~item.mask, item.roi & item.mask
+            middle = offset + int(normal.sum())
+            end = middle + int(tumor.sum())
             for name, scores in item.maps.items():
-                values = normalize(scores, saved.limits[name])
-                self.sorted_scores[name].append((
-                    np.sort(values[item.roi & ~item.mask]),
-                    np.sort(values[item.roi & item.mask]),
-                ))
+                values = storage[name]
+                values[offset:middle] = np.sort(scores[normal])
+                values[middle:end] = np.sort(scores[tumor])
+                self.sorted_scores[name].append((values[offset:middle], values[middle:end]))
+            offset = end
+
+    def per_slice(self, method: str, thresholds: np.ndarray) -> np.ndarray:
+        """Return [slice, raw cutoff, truth, prediction] counts. Ties are negative."""
+        result = np.empty((len(self.labels), len(thresholds), 2, 2), dtype=np.int64)
+        thresholds = score_cutoffs(thresholds, np.dtype("float32"))
+        for i, groups in enumerate(self.sorted_scores[method]):
+            for truth, scores in enumerate(groups):
+                negative = scores.searchsorted(thresholds, side="right")
+                result[i, :, truth, 0] = negative
+                result[i, :, truth, 1] = len(scores) - negative
+        return result
 
     def matrices(
         self, method: str, thresholds: np.ndarray, min_tumor_pixels: int
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Return [threshold, truth, prediction] counts for pixels and images."""
-        if min_tumor_pixels < 1 or not np.all((0 <= thresholds) & (thresholds <= 1)):
-            raise ValueError("Expected a positive pixel count and thresholds in [0, 1]")
-        pixels = np.zeros((len(thresholds), 2, 2), dtype=np.int64)
+        """Only the image decision uses the minimum positive count."""
+        if min_tumor_pixels < 1:
+            raise ValueError("Expected a positive pixel count")
+        slices = self.per_slice(method, thresholds)
+        detected = slices[:, :, :, 1].sum(axis=2) >= min_tumor_pixels
+        pixels = slices.sum(axis=0)
         images = np.zeros_like(pixels)
-        for label, groups in zip(self.labels, self.sorted_scores[method]):
-            positives = np.zeros(len(thresholds), dtype=np.int64)
-            for truth, scores in enumerate(groups):
-                negative = np.searchsorted(scores, thresholds, side="right")
-                pixels[:, truth, 0] += negative
-                pixels[:, truth, 1] += len(scores) - negative
-                positives += len(scores) - negative
-            detected = positives >= min_tumor_pixels
-            images[:, label, 0] += ~detected
-            images[:, label, 1] += detected
+        for label in (0, 1):
+            subset = detected[self.labels == label]
+            images[:, label, 1] = subset.sum(axis=0)
+            images[:, label, 0] = len(subset) - images[:, label, 1]
         return pixels, images
 
-    def show(self, method: str, pixel_threshold: float, min_tumor_pixels: int,
-             index: int, curve_steps: int) -> None:
-        """Render reports, curves and segmentation without writing any files."""
+    def report(self, method: str, grid: np.ndarray, thresholds: np.ndarray,
+               quantile: float, minimum: int) -> None:
+        """Display weighted reports and curves without expanding pixel labels."""
         import matplotlib.pyplot as plt
 
-        grid = np.linspace(0, 1, curve_steps)
-        thresholds = np.r_[pixel_threshold, grid]
-        matrices = self.matrices(method, thresholds, min_tumor_pixels)
+        matrices = self.matrices(method, thresholds, minimum)
         fig, axes = plt.subplots(2, 2, figsize=(10, 6), layout="constrained")
         for (ax, curve), level, series in zip(axes, ("Pixel", "Image"), matrices):
             matrix = series[0]
@@ -78,53 +86,16 @@ class Explorer:
             points = [counts(m) for m in series[1:]]
             for metric in ("precision", "recall", "Dice"):
                 curve.plot(grid, [p[metric] for p in points], label=metric)
-            curve.axvline(pixel_threshold, color="black", linestyle="--")
-            curve.set(xlabel="Normalized pixel threshold", ylim=(-0.03, 1.03))
+            curve.axvline(quantile, color="black", linestyle="--")
+            curve.set(xlabel="Healthy pixel quantile", ylim=(-0.03, 1.03))
             curve.legend()
         fig.suptitle(f"{method} · Exploratory test results")
         plt.show()
         plt.close(fig)
 
-        item = self.saved[index]
-        scores = normalize(item.maps[method], self.saved.limits[method])
-        predicted = (scores.astype(float) > pixel_threshold) & item.roi
-        fig, axes = plt.subplots(1, 4, figsize=(11, 3), layout="constrained")
-        for ax, image, title in zip(
-            axes, (item.original, item.mask, scores, predicted),
-            ("Original", "Ground truth", "Score", f"Prediction ({predicted.sum()} pixels)"),
-        ):
-            ax.imshow(image, cmap="inferno" if title == "Score" else "gray",
-                      vmax=None if title == "Original" else 1, vmin=0)
-            ax.axis("off")
-            ax.set_title(title)
-        fig.suptitle(f"{method} · {item.name}")
-        plt.show()
-        plt.close(fig)
-
 
 def controls(folder: str) -> None:
-    """Create independent controls for each method in Jupyter or Colab."""
-    from IPython.display import display
-    import ipywidgets as widgets
-    from src.config import load_config
+    """Open the same quantile explorer as the evaluation notebook."""
+    from src.evaluation.qualitative import analyze_segmentation
 
-    saved = SavedScores(folder)
-    explorer = Explorer(saved)
-    cfg = load_config(saved.folder / "evaluation_config.yaml").evaluation.exploration
-    for name in saved.limits:
-        options = dict(continuous_update=False, style={"description_width": "initial"})
-        threshold = widgets.FloatSlider(
-            description="pixel_threshold", value=cfg.pixel_threshold, min=0, max=1,
-            step=0.001, readout_format=".3f", **options,
-        )
-        minimum = widgets.BoundedIntText(
-            description="min_tumor_pixels", min=1, value=cfg.min_tumor_pixels,
-            max=max(r["width"] * r["height"] for r in saved.records), **options,
-        )
-        image = widgets.IntSlider(description="Slice", min=0, max=len(saved)-1, **options)
-        output = widgets.interactive_output(explorer.show, {
-            "method": widgets.fixed(name), "pixel_threshold": threshold,
-            "min_tumor_pixels": minimum, "index": image,
-            "curve_steps": widgets.fixed(cfg.curve_steps),
-        })
-        display(widgets.VBox([widgets.HTML(f"<b>{name}</b>"), threshold, minimum, image, output]))
+    analyze_segmentation(folder).interactive()

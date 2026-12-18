@@ -2,7 +2,9 @@ import csv
 import hashlib
 import json
 from collections.abc import Iterator
+from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryFile
 from time import perf_counter
 
 import numpy as np
@@ -15,6 +17,7 @@ from src.baselines.kmeans import KMeansAnomalyDetector
 from src.config import Config, Evaluation, load_config
 from src.data.dataset import BraTSDataset
 from src.data.transforms import make_transforms
+from src.evaluation.calibration import SPLITS, missing_references, reference_scores
 from src.evaluation.scores import SavedScores, normalize
 from src.evaluation.data import EvaluationDataset, Slice, test_dataset, training_paths
 from src.evaluation.metrics import calibrate, ranking, segmentation
@@ -70,7 +73,7 @@ class Comparison:
         self.device = next(self.encoder.parameters()).device
         self.jepa = JEPAInference(config, self.device)
 
-    def fit_baseline(self, folder: Path) -> float:
+    def fit_baseline(self, folder: Path, *, reuse_only: bool = False) -> float:
         """Reuse only centroids from the same split, backbone, transforms and fit settings."""
         cfg = self.settings.kmeans
         signature = {
@@ -83,13 +86,20 @@ class Comparison:
         metadata = folder / "kmeans_cache.json"
         if cache.exists() and metadata.exists():
             info = json.loads(metadata.read_text(encoding="utf-8"))
-            if info["key"] == key:
+            keys = {key}
+            if reuse_only and self.config.data.dataset == "medianomaly":
+                # Snapshots from before BMAD had no dataset field.
+                signature["data"].pop("dataset")
+                keys.add(hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest())
+            if info["key"] in keys:
                 centers = np.load(cache, allow_pickle=False)
                 if centers.shape != (cfg.n_clusters, self.encoder.output_dim) or not np.isfinite(centers).all():
                     raise ValueError("Invalid cached K-Means centers")
                 self.kmeans = KMeansAnomalyDetector(torch.from_numpy(centers).to(self.device))
                 return info["fit_seconds"]
 
+        if reuse_only:
+            raise ValueError("Calibration requires matching original K-Means centroids and metadata")
         transform = make_transforms(train=False, **self.config.data.transform_kwargs())
         loader = DataLoader(BraTSDataset(self.train_paths, transform), batch_size=self.settings.batch_size)
         _sync(self.device)
@@ -126,25 +136,29 @@ class Comparison:
             results.append((roi, maps))
         return results
 
-    def batches(self, dataset: EvaluationDataset, desc: str) -> Iterator[tuple[Slice, np.ndarray, dict[str, np.ndarray]]]:
+    def batches(self, dataset: EvaluationDataset, desc: str, methods: tuple[str, ...] = METHODS) -> Iterator[tuple[Slice, np.ndarray, dict[str, np.ndarray]]]:
         """Keep original geometries separate when image sizes differ."""
         loader = DataLoader(dataset, batch_size=self.settings.batch_size, collate_fn=list)
         for batch in tqdm(loader, desc=desc):
-            for item, (roi, maps) in zip(batch, self.maps(batch)):
+            for item, (roi, maps) in zip(batch, self.maps(batch, methods)):
                 yield item, roi, maps
 
-    def thresholds(self, folder: Path) -> dict[str, dict[float, float]]:
-        """Calibrate exclusively on the normal validation split."""
-        scores = {name: [] for name in METHODS}
-        for _, roi, maps in self.batches(self.validation, "Calibration"):
-            for name in METHODS:
-                scores[name].append(maps[name][roi])
-        thresholds = {}
-        for name, arrays in scores.items():
-            pooled = np.concatenate(arrays)
-            np.save(folder / f"validation_{name}.npy", pooled)
-            thresholds[name] = calibrate(pooled, self.settings.calibration)
-        return thresholds
+    def save_references(self, folder: Path, missing: dict[str, tuple[str, ...]]) -> None:
+        """Stream healthy pixels through local temporary files, one pass per split."""
+        for split, methods in missing.items():
+            dataset = self.validation if split == "validation" else EvaluationDataset(self.config, self.train_paths)
+            with ExitStack() as stack:
+                files = {name: stack.enter_context(TemporaryFile()) for name in methods}
+                for _, roi, maps in self.batches(dataset, f"Healthy {split}", methods):
+                    for name, file in files.items():
+                        maps[name][roi].astype(np.float32, copy=False).tofile(file)
+                for name, file in files.items():
+                    path = folder / f"{split}_{name}.npy"
+                    temporary = path.with_suffix(".partial.npy")
+                    values = np.memmap(file, dtype=np.float32, mode="r")
+                    np.save(temporary, values)
+                    del values
+                    temporary.replace(path)
 
     def benchmark(self) -> dict[str, dict]:
         """Time each standalone method including transfer, backbone and restoration."""
@@ -168,6 +182,22 @@ class Comparison:
                 if self.device.type == "cuda" else None,
             }
         return results
+
+
+def complete_calibration(output_dir: str | Path, experiment_dir: str | Path, data_dir: str | Path) -> None:
+    """Append missing healthy references to an existing run. Never open test images."""
+    folder = Path(output_dir)
+    missing = missing_references(folder)
+    if not missing:
+        return
+    saved = load_config(folder / "evaluation_config.yaml")
+    metadata = json.loads((folder / "run.json").read_text(encoding="utf-8"))
+    run = Comparison(Path(experiment_dir), Path(data_dir), metadata["checkpoint"], saved.evaluation)
+    if run.digest != metadata["split_digest"] or run.config != saved:
+        raise ValueError("Calibration requires the original experiment and split")
+    if any("K-Means" in methods for methods in missing.values()):
+        run.fit_baseline(folder, reuse_only=True)
+    run.save_references(folder, missing)
 
 
 def preview(
@@ -208,15 +238,14 @@ def evaluate_saved(source: str | Path, output_dir: str | Path) -> dict:
 
 
 def _report(source: Path, folder: Path) -> dict:
-    """Use raw validation cutoffs for decisions and global test scaling for ranking."""
+    """Use saved raw cutoffs for decisions and global test scaling for ranking."""
     saved = SavedScores(source)
     config = load_config(source / "evaluation_config.yaml")
     settings = config.evaluation
     timing = json.loads((source / "timing.json").read_text(encoding="utf-8"))
-    thresholds = {
-        name: calibrate(np.load(source / f"validation_{name}.npy"), settings.calibration)
-        for name in METHODS
-    }
+    # Replay the original decisions even after adding new healthy distributions.
+    original = json.loads((source / "thresholds.json").read_text(encoding="utf-8"))
+    thresholds = {name: {float(q): t for q, t in row.items()} for name, row in original.items()}
     if source != folder:
         _json(folder / "thresholds.json", thresholds)
     figures = folder / "figures"
@@ -238,7 +267,7 @@ def _report(source: Path, folder: Path) -> dict:
         for name in METHODS:
             values = maps[name][roi]
             scores[name].append(values)
-            stats = segmentation(actual, values > cutoffs[name])
+            stats = segmentation(actual, values > np.float64(cutoffs[name]))
             rows.append({"slice": item.name, "label": item.label, "method": name,
                          "image_score": float(values.max()), **stats})
             # Keep only the best/worst tumor and largest FP/FN examples in memory.
@@ -264,10 +293,10 @@ def _report(source: Path, folder: Path) -> dict:
         maxima = np.array([a.max() for a in arrays])
         values = np.concatenate(arrays)
         del arrays
-        # Validation thresholds stay on the original raw scale.
+        # Healthy thresholds stay on the original raw scale.
         metrics = {}
         for q, threshold in thresholds[name].items():
-            stats = segmentation(actual, values > threshold)
+            stats = segmentation(actual, values > np.float64(threshold))
             sensitivity.append({"method": name, "quantile": q, "threshold": threshold, **stats})
             if q == quantile:
                 metrics.update({"threshold": threshold, **stats})
@@ -296,7 +325,7 @@ def evaluate(
     checkpoint: str = "best_checkpoint.pt", output_dir: str | Path | None = None,
     settings: Evaluation | None = None,
 ) -> dict:
-    """Fit on train, calibrate on validation, then compare both methods on test."""
+    """Fit on train, calibrate on healthy pixels, then compare both methods on test."""
     experiment = Path(experiment_dir)
     folder = Path(output_dir) if output_dir else experiment / "evaluation"
     if (folder / "scores_manifest.json").exists() or (folder / "metrics.json").exists():
@@ -315,7 +344,12 @@ def evaluate(
     timing["K-Means"]["fit_seconds"] = fit_seconds
     timing["JEPA"]["fit_seconds"] = None
     _json(folder / "timing.json", timing)
-    thresholds = run.thresholds(folder)
+    run.save_references(folder, {split: METHODS for split in SPLITS})
+    calibration = run.settings.calibration
+    thresholds = {
+        name: calibrate(reference_scores(folder, name, calibration.source), calibration, inplace=True)
+        for name in METHODS
+    }
     _json(folder / "thresholds.json", thresholds)
 
     # Even the test directory is opened only after the thresholds are saved.

@@ -16,7 +16,7 @@ from src.data.dataset import build_dataloaders
 from src.evaluation.data import test_dataset as read_test
 from src.evaluation.scores import SavedScores, normalize
 from src.evaluation.explore import Explorer, counts
-from src.evaluation.evaluate import evaluate, evaluate_saved
+from src.evaluation.evaluate import Comparison, complete_calibration, evaluate, evaluate_saved
 from src.evaluation.metrics import calibrate, ranking, segmentation
 from src.inference.anomaly_maps import foreground, restore_map
 from src.inference.jepa import JEPAInference, make_masks
@@ -199,7 +199,8 @@ def test_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         maps = [normalize(item.maps[name], saved.limits[name]) for item in saved]
         assert min(m.min() for m in maps) == pytest.approx(0)
         assert max(m.max() for m in maps) == pytest.approx(1)
-        pixels, images_cm = explorer.matrices(name, np.array([0.5, 1.]), 10)
+        maps = [item.maps[name] for item in saved]
+        pixels, images_cm = explorer.matrices(name, np.array([0.5, np.inf]), 10)
         actual = np.concatenate([item.mask.flatten() for item in saved])
         detected = np.concatenate([m.flatten() > 0.5 for m in maps])
         assert counts(pixels[0])["Dice"] == segmentation(actual, detected)["dice"]
@@ -210,6 +211,25 @@ def test_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         evaluate_saved(output, output)
     assert evaluate_saved(output, tmp_path / "replay") == results
     assert before == (output / "metrics.json").read_bytes()
+    # Simulate an existing run missing just the healthy JEPA training distribution.
+    path = output / "train_JEPA.npy"
+    expected = np.load(path)
+    path.unlink()
+    original = Comparison.maps
+    calls = []
+
+    def tracked(run, batch, methods):
+        calls.append(methods)
+        assert all(item.name in {p.name for p in run.train_paths} for item in batch)
+        return original(run, batch, methods)
+
+    monkeypatch.setattr(Comparison, "maps", tracked)
+    complete_calibration(output, tmp_path, tmp_path)
+    assert calls and set(calls) == {("JEPA",)}
+    np.testing.assert_array_equal(np.load(path), expected)
+    complete_calibration(output, tmp_path / "absent", tmp_path / "absent")
+    assert before == (output / "metrics.json").read_bytes()
+    assert json.loads((output / "thresholds.json").read_text()) == cutoffs
     Image.new("L", (40, 40), 100).save(tmp_path / "train/patient_9_flair.png")
     with pytest.raises(ValueError, match="split differs"):
         evaluate(tmp_path, tmp_path, output_dir=tmp_path / "other")

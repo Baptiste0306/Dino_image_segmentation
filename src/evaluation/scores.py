@@ -4,6 +4,8 @@ from pathlib import Path
 
 import numpy as np
 
+METHODS = ("K-Means", "JEPA")
+
 
 @dataclass
 class SavedSlice:

@@ -6,8 +6,8 @@ from matplotlib.figure import Figure
 from matplotlib.patches import Patch
 
 from src.evaluation.data import Slice
+from src.evaluation.scores import METHODS
 
-METHODS = ("K-Means", "JEPA")
 COLORS = ("#007785", "#bf492e")
 Example = tuple[Slice, dict[str, np.ndarray]]
 
@@ -49,12 +49,12 @@ def comparison(
         for col, method in zip((2, 4), METHODS):
             cutoff = thresholds[method]
             row[col].imshow(maps[method], cmap="inferno", vmin=0, vmax=2 * cutoff)
-            row[col + 1].imshow(maps[method] > cutoff, cmap="gray", vmin=0, vmax=1)
+            row[col + 1].imshow(maps[method] > np.float64(cutoff), cmap="gray", vmin=0, vmax=1)
         for ax in row:
             ax.set(xticks=[], yticks=[])
     for ax, title in zip(axes[0], titles):
         ax.set_title(title, fontsize=11, weight="bold")
-    fig.supxlabel("Heatmaps run from black (0) to yellow (2 × validation cutoff). White denotes positive pixels.", fontsize=10)
+    fig.supxlabel("Heatmaps run from black (0) to yellow (2 × healthy cutoff). White denotes positive pixels.", fontsize=10)
     fig.savefig(path, dpi=300)
 
 
@@ -69,7 +69,7 @@ def plot_results(folder: Path, curves: dict, histograms: dict, sensitivity: list
     plots = [
         ("precision_recall", "Pixel precision–recall", "Recall", "Precision"),
         ("roc", "Pixel ROC", "False positive rate", "True positive rate"),
-        ("dice_vs_quantile", "Global Dice at validation cutoffs", "Validation quantile", "Dice"),
+        ("dice_vs_quantile", "Global Dice at healthy cutoffs", "Healthy quantile", "Dice"),
     ]
     for key, title, xlabel, ylabel in plots:
         fig = Figure(figsize=(6, 4.5), layout="constrained")

@@ -5,7 +5,7 @@
 On BMAD and MedIAnomaly BraTS2021 slices, does contextual prediction improve tumor
 localization over global K-Means on the same frozen DINOv3 features?
 The primary endpoint is pooled pixel average precision. Secondary endpoints
-include pixel and slice AUROC/AP, validation-calibrated Dice and resource use.
+include pixel and slice AUROC/AP, healthy-calibrated Dice and resource use.
 A slice without a visible lesion does not establish a healthy patient.
 
 P0 establishes the measurement protocol. P1 isolates data, scoring and
@@ -25,6 +25,15 @@ evidence becomes available.
 - [x] INF-07 · Check sampling, contexts, coverage, error aggregation, scaling and batch equivalence.
 - [ ] RUN-01 · Evaluate the original best checkpoint on Colab. Check file pairing, split digest, model revision, coverage and memory.
 - [ ] RUN-02 · Compare against previously measured results at the same checkpoint and split. Treat this as a combined protocol effect. Do not attribute a joint change to any individual step.
+
+## P0 · Segmentation diagnostics at a fixed checkpoint
+
+- [x] EVAL-01 · Cache healthy training and validation scores separately. Compare exact raw quantiles without test calibration.
+- [x] EVAL-02 · Report slice Dice, recall groups, lesion size and missed tumors.
+- [x] EVAL-03 · Plot score overlap, healthy split differences, size effects and quantile sensitivity.
+- [x] EVAL-04 · Compare pinned slices and error maps with independent pixel and image decisions.
+- [x] EVAL-05 · Complete older evaluations in Colab and explore saved scores on CPU.
+- [ ] RUN-03 · Fix a healthy false-positive budget before test analysis. Compare calibration sources at the same checkpoint and quantify validation drift, missed lesions and size effects.
 
 ## P1 · Measurement and data
 

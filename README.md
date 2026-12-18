@@ -93,7 +93,7 @@ experiments default to `bmad`. Configurations and checkpoints without
 this field are interpreted as `medianomaly`. Use a separate experiment
 directory for each benchmark. Data and model settings must match on resume.
 
-| Dataset | Local root | Training | Checkpoint selection and calibration |
+| Dataset | Local root | Training | Healthy validation for checkpoint selection |
 | --- | --- | --- | --- |
 | `bmad` | `/content/BraTS2021_slice` | `train/good/` | `valid/good/img/` |
 | `medianomaly` | `/content/BraTS2021` | Normal subset of `train/` | Held-out normal subset of `train/` |
@@ -321,7 +321,7 @@ clinical diagnosis. A patient with a tumor can have slices without visible
 lesions.
 
 Use [evaluation.ipynb](notebooks/evaluation.ipynb) in a fresh Colab session.
-The notebook needs the repository revision with the evaluation code, access
+Fresh inference requires the repository revision with the evaluation code, access
 to the same Hugging Face model, the extracted local data and the experiment's
 `config.yaml` and `best_checkpoint.pt`. No training session is required.
 For a local Python environment install `pip install -r requirements.txt`.
@@ -401,13 +401,16 @@ the same path. Do not mix data versions.
 - **Scale.** For continuous metrics each method uses its own test-wide
   `(score - min) / (max - min + 1e-8)` over all ROI pixels. A constant
   distribution maps to zero. This retrospective scale is specific to the
-  test cohort. It never sets the validation operating points. Comparing
+  test cohort. It never sets the segmentation operating points. Comparing
   absolute results to BMAD requires matching the datasets and splits.
 
 ### Metric conventions
 
-Each method has its own raw 99th percentile over **all normal validation ROI
-pixels** after postprocessing. Only scores strictly above this threshold
+Each method has its own raw 99th percentile over **healthy training and
+validation ROI pixels** after deterministic inference and smoothing.
+`evaluation.calibration.source` accepts `train`, `validation` and
+`train_validation` (default). Pooling weights each pixel equally, so the
+larger split contributes more. Only scores strictly above this threshold
 are positive. The 95th, 97.5th, 99th, 99.5th and 99.9th percentiles also
 give an operating-point sensitivity analysis. Tied scores can make realized
 false-positive rates differ. No test threshold is used for deployment.
@@ -447,31 +450,63 @@ Every evaluation saves `anomaly_maps/*.npz` with both raw postprocessed
 maps, the original slice, binary truth and ROI. `scores_manifest.json`
 stores slice names, dimensions, crop coordinates and labels.
 `normalization.json` holds method-specific test extrema.
-`validation_*.npy` stores the pooled raw calibration pixels.
+`train_*.npy` and `validation_*.npy` store healthy raw pixels per method.
 Keep these files, the saved config, timing and coverage together on private
 storage. They contain sensitive data. Do not commit notebook outputs.
 
-For CPU-only analysis set `replay_only = True` in notebook step 4, then run
-steps 9–12. No dataset, model weights, Hugging Face login or GPU is needed.
-The Explorer sorts each slice's scores once to speed up repeated queries.
-The full report can also be regenerated in a new directory.
+**Existing evaluation.** Run notebook steps 1–4 with `mode="auto"`. Check
+that step 4 detects saved test scores in `output_dir`. Run 5a, 5b and 8.
+Step 5a extracts `Brain_AD.zip` or `BraTS2021.tar.gz` from
+`/content/drive/MyDrive/colab_backup/dataset/` as in training. Step 8
+uses the recorded checkpoint, split digest, settings and cached centroids.
+It only appends missing healthy split/method files. Keep the original
+checkpoint at its recorded path. Official thresholds, maps and metrics
+remain unchanged. With all references present, steps 5a, 5b and 8 do nothing.
+
+**CPU analysis.** Run 1–4 with `mode="cpu"`, then 11 and 14. Steps 12a–b
+show statistics, 13 shows a static grid and 15 exposes the current table.
+With old validation files alone, select `validation` in step 11. No dataset,
+weights, Hugging Face login or GPU is needed. The first call indexes test
+files once and sorts raw reference scores on temporary local disk. Each
+method builds its healthy index on first use. Allow local space for both
+test maps and healthy scores plus a validation index (four bytes per score).
+Close unused analyses before rebuilding indexes on a constrained runtime.
 
 ```python
-from src.evaluation.evaluate import evaluate_saved
-from src.evaluation.explore import controls
+from src.evaluation.qualitative import analyze_segmentation
 
-results = evaluate_saved(output_dir, output_dir / "cpu_replay")
-controls(output_dir)
+analysis = analyze_segmentation(output_dir, method="JEPA", pixel_quantile=0.99,
+                                calibration_source="train_validation")
+display(analysis.summary())
+analysis.plot_statistics()
+analysis.visualize(group="Failed", n=5)
+analysis.interactive(group="random", n=10)
+display(analysis.df)
 ```
 
-Each method has independent controls. A pixel is positive when its normalized
-score strictly exceeds `pixel_threshold`. A slice is positive when at least
-`min_tumor_pixels` ROI pixels are positive. Report rows and confusion matrices
-use 0 for normal and 1 for tumor. Rows represent truth and columns predictions.
-Both levels show precision, recall and Dice across pixel thresholds at the
-chosen minimum pixel count. These read-only test views must not be used to
-select deployment settings. They do not affect continuous scores or official
-validation-calibrated results.
+**Choosing a quantile.** Start with a healthy false-positive budget.
+At q = 0.99 about 1% of reference pixels exceed the cutoff, potentially
+hundreds per slice. Compare train and validation exceedance rates. Both
+models have seen training images, so validation alone is a useful check
+for an optimistic training distribution. Inspect overlap between test
+classes and Dice versus lesion size to diagnose failure modes. If even
+oracle Dice is low, a single global threshold has limited room to help.
+Test curves are descriptive only. Freeze the operating point independently
+of test labels. Step 16 replays the original thresholds in a separate folder.
+
+The slider spans 0.9000–0.9999. Each raw cutoff matches the empirical
+linear quantile. A slice is positive when at least `min_tumor_pixels` ROI
+pixels exceed it. This count only changes image classification. Confusion
+matrices have true classes in rows and predictions in columns (0 normal,
+1 tumor). Slice statistics use tumor slices only. Recall intervals are
+Failed [0, 5%), Poor [5, 40%), Partial [40, 75%) and Good [75, 100%].
+Tumor fraction divides positive ROI truth pixels by full image area.
+Random samples include both classes. All mode rotates through nonempty
+groups up to the requested total. Method and slider changes pin the same
+images. Resample draws again from frozen groups, and Refresh groups
+rebuilds them at the current cutoff. An integer seed repeats the sequence
+of draws. Leave it blank or use None for fresh draws. Heatmaps use the
+saved per-method global min–max scale throughout.
 
 The 300 dpi figures include pixel PR and ROC, score densities, Dice against
 quantile, coverage and a seeded sample alternating normal and tumor slices.

@@ -7,6 +7,7 @@ pydantic>=2
 tqdm
 matplotlib
 numpy
+pandas
 scipy
 scikit-learn
 ipywidgets>=8
