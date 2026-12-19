@@ -48,7 +48,8 @@ evidence becomes available.
 
 ## P1 · Training
 
-- [ ] TRAIN-01 · Allow the last row and column in training masks. Change only sampling bounds.
+- [x] TRAIN-01 · Include the last valid context and target origins in the training collator. Preserve the original inference masks and row-major truncation.
+- [ ] RUN-04 · Retrain the new baseline in a fresh folder with TRAIN-01 enabled. Compare with the original bounds on the same split, seed and hyperparameters. Keep border suppression at zero for both runs.
 - [ ] TRAIN-02 · Remove row-major context truncation bias while holding visible-token counts fixed.
 - [ ] TRAIN-03 · Compare compatible pretrained I-JEPA predictor initialization with random initialization. Document any unmatched weights.
 - [ ] TRAIN-04 · Study learning rate, warmup, weight decay, batch size and training length one at a time. Select settings on validation only.

@@ -32,7 +32,7 @@ config = load_config("configs/default.yaml")
 results = train(
     config=config,
     data_dir="/content/BraTS2021_slice",
-    output_dir="/content/drive/MyDrive/project_MADJEPA/bmad/experiment_01",
+    output_dir="/content/drive/MyDrive/project_MADJEPA/bmad/experiment_02",
     resume_from=None,
 )
 ```
@@ -195,8 +195,14 @@ block 0 for images 0 and 1. The next two contain block 1 for the same images.
 
 [`MaskCollator`](src/data/multiblock.py) accepts image tensors only.
 It follows the [MADJEPA sampling rules](https://github.com/Sabina085/madjepa/blob/61fa996e87d9029cde242ae0835c52ce7446498f/src/masks/multiblock.py).
-The exclusive placement bounds give a 13 × 13 initial context in the top
-left. The last row and column never receive targets. Target blocks can
+The new baseline uses `mask.include_last_position: true` for training and
+validation. Each origin ranges from zero through grid size minus block size,
+inclusive. All 196 patches can become targets and the initial 13 × 13 context
+can occupy any of the four corners. Sampling frequencies still vary by position.
+Set the flag to `false` to reproduce the original exclusive bounds. Older
+snapshots without the flag keep those bounds. Inference masks are unchanged.
+Use a fresh experiment folder (`experiment_02` in both notebooks) for retraining.
+Target blocks can
 overlap each other. After removing their union, we keep the first K visible
 indices in row order, where K is the shortest context in the batch.
 If 20 attempts fail to keep more than 10 patches, we raise an error
@@ -330,10 +336,10 @@ For a local Python environment install `pip install -r requirements.txt`.
 from src.evaluation.evaluate import evaluate
 
 results = evaluate(
-    experiment_dir="/content/drive/MyDrive/project_MADJEPA/bmad/experiment_01",
+    experiment_dir="/content/drive/MyDrive/project_MADJEPA/bmad/experiment_02",
     data_dir="/content/BraTS2021_slice",
     checkpoint="best_checkpoint.pt",
-    output_dir="/content/drive/MyDrive/project_MADJEPA/bmad/experiment_01/evaluation_madjepa",
+    output_dir="/content/drive/MyDrive/project_MADJEPA/bmad/experiment_02/evaluation_madjepa",
 )
 print(results)
 ```

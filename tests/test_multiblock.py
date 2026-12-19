@@ -2,17 +2,33 @@ import pytest
 import torch
 from torch.utils.data import DataLoader
 
-from src.config import load_config
+from src.config import Config, load_config
 from src.data.multiblock import MaskCollator, apply_masks
 
 CFG = load_config()
 MASK = CFG.mask.model_dump()
 
 
-def test_masks() -> None:
-    """T02: check bounds, disjoint context, row order and batch truncation."""
+def test_training_reaches_every_patch() -> None:
+    """All 196 patches can appear in both target and visible context masks."""
+    assert CFG.mask.include_last_position
+    collator = MaskCollator(CFG.data.crop_size, **MASK, seed=42)
+    batch = [torch.zeros(3, 224, 224)]
+    visible, targets = set(), set()
+    for _ in range(256):
+        _, enc, pred = collator(batch)
+        visible.update(enc[0].flatten().tolist())
+        targets.update(torch.cat(pred).flatten().tolist())
+    assert targets == visible == set(range(196))
+
+
+def test_original_masks() -> None:
+    """Older snapshots retain exclusive placement and row-major truncation."""
+    snapshot = CFG.model_dump()
+    del snapshot["mask"]["include_last_position"]
+    original = Config.model_validate(snapshot)
     batch = [torch.zeros(3, 224, 224), torch.ones(3, 224, 224)]
-    images, enc, pred = MaskCollator(CFG.data.crop_size, **MASK, seed=42)(batch)
+    images, enc, pred = MaskCollator(CFG.data.crop_size, **original.mask.model_dump(), seed=42)(batch)
     assert torch.equal(images, torch.stack(batch))
     assert len(enc) == 1 and len(pred) == 4
     for mask in enc + pred:

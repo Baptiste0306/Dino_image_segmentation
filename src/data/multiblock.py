@@ -40,6 +40,7 @@ class MaskCollator:
     enc_min_keep: int
     max_attempts: int
     seed: int | None = None
+    include_last_position: bool = True
 
     def __post_init__(self) -> None:
         """Build a row-major grid of patch indices."""
@@ -68,10 +69,11 @@ class MaskCollator:
         return min(height, self.side - 1), min(width, self.side - 1)
 
     def _block(self, size: tuple[int, int]) -> Tensor:
-        """Keep MADJEPA's exclusive bounds, leaving the last row and column unused."""
+        """Include the last valid origin for both contexts and targets."""
         height, width = size
-        top = self.rng.randrange(self.side - height)
-        left = self.rng.randrange(self.side - width)
+        stop = self.side + int(self.include_last_position)
+        top = self.rng.randrange(stop - height)
+        left = self.rng.randrange(stop - width)
         return self.grid[top:top + height, left:left + width].flatten()
 
     def _context(self, size: tuple[int, int], targets: Tensor) -> Tensor:

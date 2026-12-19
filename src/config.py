@@ -29,6 +29,8 @@ class Data(Settings):
 
 
 class Mask(Settings):
+    # Snapshots written before the bounds correction used exclusive placement.
+    include_last_position: StrictBool = False
     patch_size: PositiveInt
     num_enc_masks: PositiveInt
     num_pred_masks: PositiveInt
