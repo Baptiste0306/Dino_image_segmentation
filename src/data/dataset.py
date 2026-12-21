@@ -133,7 +133,7 @@ def build_dataloaders(config: Config, data_dir: str | Path) -> tuple[DataLoader,
     # With workers, the loader generator supplies fresh training seeds each epoch.
     collator = MaskCollator(config.data.crop_size, **mask, seed=None if cfg.num_workers else cfg.seed)
     training = DataLoader(
-        BraTSDataset(train, make_transforms(train=True, **data)),
+        BraTSDataset(train, make_transforms(train=True, intensity=cfg.intensity, **data)),
         shuffle=True, generator=torch.Generator().manual_seed(cfg.seed),
         collate_fn=collator, **options,
     )

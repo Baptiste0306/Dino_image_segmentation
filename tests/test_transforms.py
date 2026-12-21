@@ -2,10 +2,42 @@ import pytest
 import torch
 from PIL import Image
 
-from src.config import load_config
-from src.data.transforms import crop_box, make_transforms
+from src.config import Intensity, load_config
+from src.data.transforms import augment_intensity, crop_box, make_transforms
 
 DATA = load_config().data.transform_kwargs()
+
+
+@pytest.mark.parametrize(("experiment", "expected"), [
+    ("baseline", [0.2, 1.0]),
+    ("EXP-01", [0.22, 1.0]),
+    ("EXP-02", [0.24, 0.96]),
+    ("EXP-03", [0.2 ** 0.8, 1.0]),
+    ("EXP-04", [0.259 ** 0.8, 0.961 ** 0.8]),
+])
+def test_intensity(experiment: str, expected: list[float]) -> None:
+    settings = Intensity(experiment=experiment, brightness=(1.1, 1.1),
+                         contrast=(0.9, 0.9), gamma=(0.8, 0.8))
+    image = torch.tensor([0., 0.2, 1.]).expand(3, 1, 3)
+    result = augment_intensity(image, settings)
+    torch.testing.assert_close(result, torch.tensor([0., *expected]).expand_as(image))
+    black = torch.zeros_like(image)
+    assert torch.equal(augment_intensity(black, settings), black)
+
+
+def test_intensity_before_normalization_only_in_training() -> None:
+    settings = Intensity(experiment="EXP-03", gamma=(0.8, 0.8))
+    image = Image.new("L", (32, 32), 64)
+    baseline = make_transforms(train=False, **DATA)(image)
+    assert torch.equal(make_transforms(train=False, intensity=settings, **DATA)(image), baseline)
+    result = make_transforms(train=True, intensity=settings, **DATA)(image)
+    expected = ((64 / 255) ** 0.8 - torch.tensor(DATA["mean"])) / torch.tensor(DATA["std"])
+    torch.testing.assert_close(result, expected[:, None, None].expand_as(result))
+
+
+def test_invalid_intensity() -> None:
+    with pytest.raises(ValueError, match="ordered"):
+        Intensity(contrast=(1.15, 0.85))
 
 
 @pytest.mark.parametrize("mode, color", [("L", 128), ("RGB", (0, 80, 255)), ("L", 0)])

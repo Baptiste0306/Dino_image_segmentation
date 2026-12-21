@@ -33,6 +33,11 @@ predictor:
   layer_norm_eps: 1.0e-6
 
 training:
+  intensity:
+    experiment: baseline  # baseline, EXP-01 (brightness), EXP-02 (contrast), EXP-03 (gamma), EXP-04 (all)
+    brightness: [0.85, 1.15]
+    contrast: [0.85, 1.15]
+    gamma: [0.8, 1.2]
   seed: 42
   batch_size: 32
   num_epochs: 20

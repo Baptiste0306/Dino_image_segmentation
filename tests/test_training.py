@@ -68,6 +68,24 @@ def test_loaders(config: Config, dataset: Path, workers: int) -> None:
         assert torch.equal(a, b)
 
 
+def test_intensity_preserves_split_masks_and_validation(config: Config, dataset: Path) -> None:
+    def sample():
+        torch.manual_seed(config.training.seed)
+        training, validation = build_dataloaders(config, dataset)
+        return training.dataset.paths, validation.dataset.paths, next(iter(training)), next(iter(validation))
+
+    train_paths, val_paths, baseline, validation = sample()
+    for preset in ("EXP-01", "EXP-02", "EXP-03", "EXP-04"):
+        config.training.intensity.experiment = preset
+        paths, held_out, batch, val = sample()
+        assert paths == train_paths and held_out == val_paths
+        assert not torch.equal(batch[0], baseline[0])
+        assert torch.equal(val[0], validation[0])
+        for actual, expected in ((batch, baseline), (val, validation)):
+            for a, b in zip(actual[1] + actual[2], expected[1] + expected[2], strict=True):
+                assert torch.equal(a, b)
+
+
 def test_unknown_ids(config: Config, dataset: Path) -> None:
     """Warn when the split cannot guarantee patient separation."""
     Image.new("L", (32, 32)).save(dataset / "train" / "unknown.png")

@@ -1,7 +1,11 @@
 from functools import partial
+from random import uniform
 
 from PIL import Image
+from torch import Tensor
 from torchvision import transforms
+
+from src.config import Intensity
 
 
 def drop_alpha(image: Image.Image) -> Image.Image:
@@ -37,6 +41,24 @@ def _prepare_slice(image: Image.Image, margin: int) -> Image.Image:
     return image.crop(crop_box(image, margin)).convert("RGB")
 
 
+def augment_intensity(image: Tensor, settings: Intensity) -> Tensor:
+    """Draw one factor per operation and slice, shared across channels."""
+    experiment = settings.experiment
+    if experiment in ("EXP-01", "EXP-04"):
+        image = (image * uniform(*settings.brightness)).clamp(0, 1)
+    if experiment in ("EXP-02", "EXP-04"):
+        foreground = image.any(dim=0)
+        if not foreground.any():
+            return image
+        pixels = image[:, foreground]
+        mean = pixels.mean()
+        image = image.clone()
+        image[:, foreground] = (mean + uniform(*settings.contrast) * (pixels - mean)).clamp(0, 1)
+    if experiment in ("EXP-03", "EXP-04"):
+        image = (image ** uniform(*settings.gamma)).clamp(0, 1)
+    return image
+
+
 def make_transforms(
     train: bool = True,
     *,
@@ -45,6 +67,7 @@ def make_transforms(
     count_border_pixels: int,
     mean: tuple[float, float, float],
     std: tuple[float, float, float],
+    intensity: Intensity | None = None,
 ) -> transforms.Compose:
     """Build the training or deterministic preprocessing pipeline for DINOv3."""
     bicubic = transforms.InterpolationMode.BICUBIC
@@ -55,9 +78,12 @@ def make_transforms(
     else:
         resize = transforms.Resize((crop_size, crop_size), interpolation=bicubic)
 
-    return transforms.Compose([
+    steps = [
         partial(_prepare_slice, margin=count_border_pixels),
         resize,
         transforms.ToTensor(),
-        transforms.Normalize(mean=mean, std=std),
-    ])
+    ]
+    if train and intensity is not None and intensity.experiment != "baseline":
+        steps.append(partial(augment_intensity, settings=intensity))
+    steps.append(transforms.Normalize(mean=mean, std=std))
+    return transforms.Compose(steps)

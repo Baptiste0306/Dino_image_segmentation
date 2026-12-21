@@ -72,7 +72,22 @@ class WeightDecay(Settings):
     scheduler: Literal["cosine"]
 
 
+class Intensity(Settings):
+    experiment: Literal["baseline", "EXP-01", "EXP-02", "EXP-03", "EXP-04"] = "baseline"
+    brightness: Range = (0.85, 1.15)
+    contrast: Range = (0.85, 1.15)
+    gamma: Range = (0.8, 1.2)
+
+    @model_validator(mode="after")
+    def check_ranges(self) -> Self:
+        for low, high in (self.brightness, self.contrast, self.gamma):
+            if low > high:
+                raise ValueError("Intensity bounds must be ordered")
+        return self
+
+
 class Training(Settings):
+    intensity: Intensity = Field(default_factory=Intensity)
     seed: NonNegativeInt
     batch_size: PositiveInt
     num_epochs: PositiveInt

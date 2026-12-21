@@ -14,15 +14,13 @@ Real MRI training and evaluation remain unverified. See the [experiment roadmap]
 
 ## Train on Colab
 
-Open [training.ipynb](notebooks/training.ipynb) once this revision is available
+Open [intensity_benchmark.ipynb](notebooks/intensity_benchmark.ipynb) once this revision is available
 on GitHub. Use Python 3.11+ and a CUDA runtime. Accept the DINOv3 model
 license, store a read token as `HF_TOKEN` in Colab Secrets and allow the
 notebook to access it. Keep outputs private and clear them before sharing.
-Extract the selected benchmark to local runtime storage. Both notebooks
-use `selection = "yaml"` by default. Choose `bmad` or `medianomaly` in the
-Colab selector to override the YAML for a new experiment. For an existing
-experiment, select its dataset and point to its saved directory.
-Mount Drive for persistent experiment files.
+Choose BMAD or MedIAnomaly in step 5. The notebook mounts Drive and
+extracts the selected archive to local runtime storage. Run all cells for
+the full comparison. For a single training run in Python use the following.
 
 ```python
 from src.config import load_config
@@ -38,7 +36,7 @@ results = train(
 ```
 
 Use a new output directory for each run. After a disconnect, restore the
-same local files, mount Drive and run notebook steps 1–5 and 11. Use
+same local files and rerun the notebook with the same series. In Python use
 `load_config(output_dir / "config.yaml")` and pass
 `resume_from=output_dir / "last_checkpoint.pt"` with the same output directory
 (as a `Path`). An unfinished epoch restarts from its beginning. Keep the
@@ -56,17 +54,43 @@ A digest checks filenames and split order, not file contents.
 The frozen weights are loaded once per run from Hugging Face and omitted
 from checkpoints. On resume, the global iteration and steps per epoch
 restore both schedules without replaying past batches. The CSV and plot
-are regenerated from checkpoint history. The notebook benchmark includes
-data loading, forward and backward passes. It excludes optimizer updates,
-so the first full training step may need additional memory.
+are regenerated from checkpoint history. The standalone training benchmark includes data loading and forward and
+backward passes without optimizer updates.
+
+## Training intensity experiments
+
+On branch `transfo_intensity_benchmark`, step 6 trains the baseline and all
+four presets in sequence. Set `include_baseline = False` for just the four
+augmented runs. Each run overrides only `training.intensity.experiment`
+for the selected dataset. [default.yaml](configs/default.yaml) defines the
+sampling ranges. Older checkpoints default to the unaugmented baseline.
+
+| Preset | Operations in order | Folder under `project_MADJEPA/<dataset>/` |
+| --- | --- | --- |
+| baseline | None | `intensity/baseline` |
+| EXP-01 | Brightness | `intensity/EXP-01` |
+| EXP-02 | Contrast | `intensity/EXP-02` |
+| EXP-03 | Gamma | `intensity/EXP-03` |
+| EXP-04 | Brightness, contrast, gamma | `intensity/EXP-04` |
+
+After the random crop and ToTensor, each training slice receives independent
+uniform draws shared across channels. Brightness multiplies by a factor in
+[0.85, 1.15]. Contrast scales deviations from the current non-black pixel
+mean by a factor in [0.85, 1.15]. Gamma raises intensities to a power in
+[0.8, 1.2]. Each step preserves black background and clips to [0, 1].
+ImageNet normalization follows. Both JEPA passes use this same tensor.
+
+Keep the baseline seed, split, masking, optimizer and model settings for all
+runs. Resume uses the saved configuration, including sampling ranges.
+Step 7 evaluates each best checkpoint in its own `evaluation_madjepa` folder.
+Step 8 writes `comparison.csv` and `validation.png` under the series folder
+(default `intensity`). Use a new series for changed settings or data.
+Validation, K-Means
+fitting and test inference use the original deterministic preprocessing.
+Compare the same best-validation checkpoints using pixel and image AUROC
+and AP. Training losses reflect different input distributions.
 
 ## Configuration
-
-For a predictor depth comparison, use [head_benchmark.ipynb](notebooks/head_benchmark.ipynb)
-on the `head_benchmark` branch. It runs the same short benchmark and training
-pipeline for 2, 4, 6 and 8 Transformer layers, changing only `predictor.depth`.
-Each depth has its own resumable experiment folder. The notebook saves a
-comparison CSV and loss curves; set `run_training = False` for timings only.
 
 Edit [configs/default.yaml](configs/default.yaml) to change preprocessing,
 mask sampling, the encoder checkpoint, predictor or training
@@ -207,7 +231,7 @@ inclusive. All 196 patches can become targets and the initial 13 × 13 context
 can occupy any of the four corners. Sampling frequencies still vary by position.
 Set the flag to `false` to reproduce the original exclusive bounds. Older
 snapshots without the flag keep those bounds. Inference masks are unchanged.
-Use a fresh experiment folder (`experiment_02` in both notebooks) for retraining.
+Use a fresh experiment folder for retraining.
 Target blocks can
 overlap each other. After removing their union, we keep the first K visible
 indices in row order, where K is the shortest context in the batch.
@@ -332,7 +356,7 @@ to normal embedding clusters? A high error is an anomaly hypothesis, not a
 clinical diagnosis. A patient with a tumor can have slices without visible
 lesions.
 
-Use [evaluation.ipynb](notebooks/evaluation.ipynb) in a fresh Colab session.
+Use step 7 of the intensity notebook or call the evaluation function directly.
 Fresh inference requires the repository revision with the evaluation code, access
 to the same Hugging Face model, the extracted local data and the experiment's
 `config.yaml` and `best_checkpoint.pt`. No training session is required.
@@ -459,7 +483,7 @@ to the final rows and columns. The width must leave at least one patch.
 The evaluation ROI and ground truth stay fixed, including lesions at the
 edges. Smoothing may spread nonzero scores back into the border.
 
-For existing grid exports, run notebook steps 1–4 in CPU mode and then 11.
+For existing grid exports, set `output_dir` to the evaluation folder.
 The comparison works even if the original run used border suppression.
 
 ```python
@@ -479,10 +503,7 @@ the table and figure in memory and leaves the evaluation directory untouched.
 
 ### Patch statistics
 
-Notebook step 10 displays six maps from `patch_statistics.npz`. New reports
-also save `figures/patch_statistics.png`. For older runs with raw grids,
-step 10 reads the grids on CPU without loading the MRI arrays or running
-inference. Runs without grids still support the continuous report.
+Reports save six maps in `patch_statistics.npz` and `figures/patch_statistics.png`.
 
 Each test slice contributes once, including normal and tumor slices. The
 input is the raw JEPA prediction error or K-Means distance at each grid
@@ -493,15 +514,14 @@ maximum occurs at that location. Ties split one vote equally. The plot
 shows percentages. Uncovered JEPA positions are excluded and shown in
 gray (NaN). K-Means uses every patch.
 
-For example, `stats["JEPA_argmax_frequency"]` in step 10 contains the
+For example, `stats["JEPA_argmax_frequency"]` contains the
 frequency grid. The maximum of a raw grid can move after smoothing, so
 these maps describe patch behavior before the image AUROC scoring step.
 
 ### CPU exploration and replay
 
-For saved results run notebook steps 1–4 with `mode="cpu"`, then 7 and 8.
-No checkpoint, dataset, Hugging Face login or GPU is needed. Rerun step 8
-to sample without replacement, or pass an integer seed to repeat the rows.
+For the saved comparison, run steps 1, 5 (settings only) and 8.
+Use the following snippet to sample slices from one evaluation folder.
 Only the requested slice files are opened. Each method uses a fixed
 test-wide heatmap scale.
 
@@ -511,10 +531,5 @@ from src.evaluation.visualization import random_slices
 display(random_slices(output_dir, n=5, seed=None))
 ```
 
-For fresh inference run steps 1–8 in auto mode with a new output folder.
-Step 5 extracts `Brain_AD.zip` or `BraTS2021.tar.gz` from
-`/content/drive/MyDrive/colab_backup/dataset/` if needed.
-An existing manifest always skips inference. Step 9 optionally rebuilds
-the continuous report with `evaluate_saved(output_dir, output_dir / "cpu_replay")`.
-It reads all test scores and reuses the recorded timings. It requires a new
-destination and ignores any existing calibration files.
+If inference has finished but the report is missing, step 7 calls
+`evaluate_saved(output_dir, output_dir / "cpu_replay")` on the saved maps.
