@@ -1,4 +1,5 @@
 from collections import defaultdict
+from contextlib import nullcontext
 from math import sqrt
 from random import Random
 
@@ -69,22 +70,45 @@ class JEPAInference:
                 self.batches.append((torch.stack(targets).to(device), torch.stack(contexts).to(device)))
         flat = torch.cat([target for target, _ in pairs])
         self.coverage = torch.bincount(flat, minlength=self.side**2).to(device)
+        self.streams: list[torch.cuda.Stream] = []
 
     @torch.inference_mode()
     def score(
         self, images: Tensor, full: Tensor, encoder: DINOv3Encoder, predictor: JEPAPredictor
     ) -> Tensor:
         """Average L2 errors over all rectangles containing each patch."""
+        return self.score_heads(images, full, encoder, [predictor])[0]
+
+    @torch.inference_mode()
+    def score_heads(
+        self, images: Tensor, full: Tensor, encoder: DINOv3Encoder,
+        predictors: list[JEPAPredictor],
+    ) -> Tensor:
+        """Share each masked encoding, returning grids in [head, image, row, column] order."""
         batch = len(images)
-        sums = full.new_zeros(batch, self.side**2)
+        sums = full.new_zeros(len(predictors), batch, self.side**2)
+        main = None
+        if images.is_cuda and len(predictors) > 1:
+            main = torch.cuda.current_stream(images.device)
+            while len(self.streams) < len(predictors):
+                self.streams.append(torch.cuda.Stream(device=images.device))
         for target, visible_indices in self.batches:
             # Flatten [rectangles, images] in mask-first order for both branches.
             context = visible_indices.repeat_interleave(batch, dim=0)
             indices = target.repeat_interleave(batch, dim=0)
             visible = encoder(images.repeat(len(target), 1, 1, 1), context)
-            prediction = predictor(visible, [context], [indices])
-            # full[:, target] has shape [B, rectangles, M, D].
-            prediction = prediction.view(len(target), batch, target.size(1), -1).transpose(0, 1)
-            errors = torch.linalg.vector_norm(prediction - full[:, target], dim=-1)
-            sums.scatter_add_(1, target.flatten().expand(batch, -1), errors.flatten(1))
-        return (sums / self.coverage.clamp_min(1)).view(batch, self.side, self.side)
+            expected = full[:, target]
+            patches = target.flatten().expand(batch, -1)
+            for i, predictor in enumerate(predictors):
+                if main is not None:
+                    self.streams[i].wait_stream(main)
+                with torch.cuda.stream(self.streams[i]) if main is not None else nullcontext():
+                    prediction = predictor(visible, [context], [indices])
+                    prediction = prediction.view(len(target), batch, target.size(1), -1).transpose(0, 1)
+                    errors = torch.linalg.vector_norm(prediction - expected, dim=-1)
+                    sums[i].scatter_add_(1, patches, errors.flatten(1))
+            # Join before the main stream can reuse the shared input buffers.
+            if main is not None:
+                for stream in self.streams[:len(predictors)]:
+                    main.wait_stream(stream)
+        return (sums / self.coverage.clamp_min(1)).view(len(predictors), batch, self.side, self.side)

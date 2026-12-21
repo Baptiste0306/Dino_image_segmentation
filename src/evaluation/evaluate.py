@@ -23,6 +23,7 @@ from src.evaluation.visualization import (
 )
 from src.inference.anomaly_maps import foreground, restore_map
 from src.inference.jepa import JEPAInference
+from src.models.predictor import JEPAPredictor
 from src.training.train import build_models
 
 
@@ -43,22 +44,28 @@ def _sync(device: torch.device) -> None:
         torch.cuda.synchronize(device)
 
 
+def _load_predictor(checkpoint: Path) -> tuple[Config, dict]:
+    """Validate metadata before sharing an encoder or loading predictor weights."""
+    state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    saved = Config.model_validate(state["config"])
+    path = checkpoint.parent / "config.yaml"
+    config = load_config(path) if path.is_file() else saved
+    if saved.model_dump(exclude={"evaluation"}) != config.model_dump(exclude={"evaluation"}):
+        raise ValueError("Experiment and checkpoint training settings differ")
+    if state["backbone"] != config.encoder.model_name:
+        raise ValueError("Backbone reference differs from checkpoint")
+    return config, state
+
+
 class Comparison:
     """Share one backbone, one verified split and fixed masks across methods."""
 
     def __init__(
         self, experiment_dir: Path, data_dir: Path, checkpoint: str, settings: Evaluation | None = None
     ) -> None:
-        state = torch.load(experiment_dir / checkpoint, map_location="cpu", weights_only=True)
-        saved = Config.model_validate(state["config"])
-        path = experiment_dir / "config.yaml"
-        config = load_config(path) if path.is_file() else saved
+        config, state = _load_predictor(experiment_dir / checkpoint)
         if settings is not None:
             config.evaluation = settings
-        if saved.model_dump(exclude={"evaluation"}) != config.model_dump(exclude={"evaluation"}):
-            raise ValueError("Experiment and checkpoint training settings differ")
-        if state["backbone"] != config.encoder.model_name:
-            raise ValueError("Backbone reference differs from checkpoint")
         self.config = config
         self.settings = config.evaluation
         self.digest = state["split_digest"]
@@ -176,9 +183,12 @@ def evaluate_jepa(
             labels.append(item.label)
             maxima.append(values.max())
 
-    truth = np.concatenate(masks)
-    values = np.concatenate(scores)
-    del masks, scores
+    return _aurocs(np.concatenate(masks), np.concatenate(scores), labels, maxima)
+
+
+def _aurocs(
+    truth: np.ndarray, values: np.ndarray, labels: list[int], maxima: list[float],
+) -> dict[str, float]:
     if not truth.any() or truth.all() or len(set(labels)) != 2:
         raise ValueError("AUROC requires both classes at pixel and image level")
     limits = {"min": float(values.min()), "max": float(values.max())}
@@ -186,6 +196,64 @@ def evaluate_jepa(
         "pixel_auroc": float(roc_auc_score(truth, normalize(values, limits))),
         "image_auroc": float(roc_auc_score(labels, normalize(np.asarray(maxima), limits))),
     }
+
+
+def evaluate_intensity_heads(
+    checkpoints: dict[str, Path], data_dir: Path, settings: Evaluation,
+) -> dict[str, dict[str, float]]:
+    """Evaluate the BMAD intensity variants with one DINOv3 and one test loader."""
+    baseline = checkpoints["baseline"]
+    run = Comparison(baseline.parent, data_dir, baseline.name, settings)
+    cfg = run.config
+    if (cfg.data.dataset != "bmad" or cfg.predictor.depth != 2
+            or cfg.training.intensity.experiment != "baseline"):
+        raise ValueError(f"Expected an unaugmented two-layer BMAD reference in {baseline}")
+    heads = {"baseline": run.predictor}
+    for name, path in checkpoints.items():
+        if name == "baseline":
+            continue
+        other, state = _load_predictor(path)
+        if (other.training.intensity.experiment != name or state["split_digest"] != run.digest
+                or other.encoder != cfg.encoder or other.data != cfg.data
+                or other.mask != cfg.mask or other.predictor != cfg.predictor):
+            raise ValueError(f"Incompatible experiment, split or model settings in {path}")
+        head = JEPAPredictor(run.encoder.output_dim, cfg.grid_size, **other.predictor.model_dump())
+        head.load_state_dict(state["predictor"])
+        heads[name] = head.to(run.device).eval()
+        del state
+
+    test = test_dataset(cfg, data_dir, run.train_paths + run.val_paths)
+    loader = DataLoader(test, batch_size=settings.batch_size, collate_fn=list)
+    grids, geometry, masks, labels = [], [], [], []
+    post = settings.postprocessing
+    for batch in tqdm(loader, desc="BMAD | shared DINOv3"):
+        images = torch.stack([item.image for item in batch]).to(run.device)
+        full = run.encoder(images)
+        grids.append(run.jepa.score_heads(images, full, run.encoder, list(heads.values())).cpu())
+        for item in batch:
+            roi = foreground(item.original, post.exclude_background)
+            if not roi.any():
+                raise ValueError(f"Empty foreground in {item.name}")
+            geometry.append((item.box, roi))
+            masks.append(item.mask[roi])
+            labels.append(item.label)
+
+    # Keep compact grids for all heads, but restore only one head's pixel scores at a time.
+    truth = np.concatenate(masks)
+    del masks
+    results = {}
+    for name, head_grids in zip(heads, torch.cat(grids, dim=1), strict=True):
+        values = np.empty(truth.size, dtype=np.float32)
+        maxima = []
+        offset = 0
+        for grid, (box, roi) in zip(head_grids, geometry, strict=True):
+            pixels = restore_map(grid, box, roi, post, cfg.data.crop_size)[roi]
+            values[offset:offset + pixels.size] = pixels
+            offset += pixels.size
+            maxima.append(pixels.max())
+        results[name] = _aurocs(truth, values, labels, maxima)
+        del values
+    return results
 
 
 def _save_scores(run: Comparison, test: EvaluationDataset, folder: Path) -> None:

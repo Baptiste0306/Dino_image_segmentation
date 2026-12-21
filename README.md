@@ -85,9 +85,13 @@ ImageNet normalization follows. Both JEPA passes use this same tensor.
 
 Keep the baseline seed, split, masking, optimizer and model settings for all
 runs. Resume uses the saved configuration, including sampling ranges.
-Step 7 runs JEPA alone on the official BMAD test split with identical
-evaluation settings. It checks the dataset, depth and intensity preset for
-each checkpoint. Pixel AUROC pools ROI pixels and image AUROC uses each
+Step 7 loads DINOv3 once and processes the official BMAD test split once.
+All five heads share the full and masked embeddings of each batch. Each
+head uses a separate CUDA stream when available. CPU runs share embeddings
+and execute the heads sequentially. The evaluator checks the training split,
+preprocessing, architecture, masks and intensity presets before sharing inputs.
+It stores small patch grids and restores one head's pixel scores at a time.
+Pixel AUROC pools ROI pixels and image AUROC uses each
 slice's maximum. Step 8 writes both AUROCs and their differences from the
 reference in percentage points to `intensity/comparison.csv`. Validation
 curves are included when training logs are available. The separate Python

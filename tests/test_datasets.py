@@ -4,13 +4,16 @@ import pytest
 import torch
 from PIL import Image
 from pydantic import ValidationError
+from transformers import DINOv3ViTConfig, DINOv3ViTModel
 
 from src.config import Config, load_config
 from src.data.dataset import build_dataloaders, patient_id
 from src.data.transforms import crop_box, make_transforms
 from src.evaluation.data import test_dataset as read_test, training_paths
+from src.evaluation.evaluate import evaluate_intensity_heads, evaluate_jepa
 from src.inference.anomaly_maps import foreground
-from src.training.train import _split_digest
+from src.models.dinov3_encoder import DINOv3Encoder
+from src.training.train import _split_digest, build_models
 
 
 @pytest.fixture
@@ -37,6 +40,50 @@ def bmad(tmp_path: Path) -> Path:
                     mask.putpixel((i % 24, 5), 255)
                 mask.save(base / "label" / name)
     return root
+
+
+def test_shared_heads(bmad: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Five different predictors must cost one encoder pass per full or masked batch."""
+    cfg = load_config()
+    cfg.data.dataset = "bmad"
+    cfg.data.crop_size = 64
+    cfg.mask.patch_size = 8
+    cfg.predictor.embed_dim = 32
+    cfg.predictor.num_heads = 4
+    cfg.evaluation.batch_size = 3  # Exercise a shorter last batch.
+    cfg.evaluation.jepa.num_masks = 6
+    model = DINOv3ViTModel(DINOv3ViTConfig(
+        image_size=64, patch_size=8, hidden_size=24, intermediate_size=48,
+        num_register_tokens=4, num_hidden_layers=1, num_attention_heads=3,
+    ))
+    monkeypatch.setattr("src.training.train.AutoModel.from_pretrained", lambda name: model)
+    digest = _split_digest(*build_dataloaders(cfg, bmad))
+    paths = {}
+    for name in ("baseline", "EXP-01", "EXP-02", "EXP-03", "EXP-04"):
+        cfg.training.intensity.experiment = name
+        _, head = build_models(cfg)
+        paths[name] = tmp_path / f"{name}.pt"
+        torch.save({"config": cfg.model_dump(), "backbone": cfg.encoder.model_name,
+                    "split_digest": digest, "predictor": head.state_dict()}, paths[name])
+
+    calls = []
+    forward = DINOv3Encoder.forward
+
+    def count(self, images, indices=None):
+        calls.append((len(images), indices is None))
+        return forward(self, images, indices)
+
+    monkeypatch.setattr(DINOv3Encoder, "forward", count)
+    with pytest.warns(UserWarning, match="overlap"):
+        expected = {name: evaluate_jepa(path, bmad, cfg.evaluation) for name, path in paths.items()}
+        separate = calls.copy()
+        calls.clear()
+        actual = evaluate_intensity_heads(paths, bmad, cfg.evaluation)
+    assert calls and calls * 5 == separate
+    for name in paths:
+        assert actual[name] == pytest.approx(expected[name])
+    with pytest.raises(ValueError, match="Incompatible"):
+        evaluate_intensity_heads({**paths, "EXP-01": paths["EXP-02"]}, bmad, cfg.evaluation)
 
 
 def test_dataset_config() -> None:
