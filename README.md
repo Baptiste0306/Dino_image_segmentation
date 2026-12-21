@@ -62,6 +62,12 @@ so the first full training step may need additional memory.
 
 ## Configuration
 
+For a predictor depth comparison, use [head_benchmark.ipynb](notebooks/head_benchmark.ipynb)
+on the `head_benchmark` branch. It runs the same short benchmark and training
+pipeline for 2, 4, 6 and 8 Transformer layers, changing only `predictor.depth`.
+Each depth has its own resumable experiment folder. The notebook saves a
+comparison CSV and loss curves; set `run_training = False` for timings only.
+
 Edit [configs/default.yaml](configs/default.yaml) to change preprocessing,
 mask sampling, the encoder checkpoint, predictor or training
 settings. `load_config()` uses PyYAML and Pydantic to validate the file.
