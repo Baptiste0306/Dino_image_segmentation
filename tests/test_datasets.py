@@ -63,7 +63,11 @@ def test_shared_heads(bmad: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         cfg.training.intensity.experiment = name
         _, head = build_models(cfg)
         paths[name] = tmp_path / f"{name}.pt"
-        torch.save({"config": cfg.model_dump(), "backbone": cfg.encoder.model_name,
+        snapshot = cfg.model_dump()
+        if name == "baseline":
+            # Older checkpoints predate the change to training mask placement.
+            del snapshot["mask"]["include_last_position"]
+        torch.save({"config": snapshot, "backbone": cfg.encoder.model_name,
                     "split_digest": digest, "predictor": head.state_dict()}, paths[name])
 
     calls = []
@@ -82,8 +86,15 @@ def test_shared_heads(bmad: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert calls and calls * 5 == separate
     for name in paths:
         assert actual[name] == pytest.approx(expected[name])
-    with pytest.raises(ValueError, match="Incompatible"):
+    with pytest.raises(ValueError, match="training.intensity.experiment='EXP-02', expected 'EXP-01'"):
         evaluate_intensity_heads({**paths, "EXP-01": paths["EXP-02"]}, bmad, cfg.evaluation)
+    state = torch.load(paths["EXP-01"], map_location="cpu", weights_only=True)
+    state["config"]["mask"]["pred_mask_scale"] = (0.1, 0.2)
+    state["split_digest"] = "different"
+    torch.save(state, paths["EXP-01"])
+    with pytest.raises(ValueError, match="split_digest") as error:
+        evaluate_intensity_heads(paths, bmad, cfg.evaluation)
+    assert "mask.pred_mask_scale" in str(error.value)
 
 
 def test_dataset_config() -> None:

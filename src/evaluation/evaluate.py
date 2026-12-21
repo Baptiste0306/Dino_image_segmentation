@@ -198,6 +198,18 @@ def _aurocs(
     }
 
 
+def _shared_settings(config: Config) -> dict:
+    """Compare only settings used by test preprocessing, inference masks and the model."""
+    return {
+        "encoder": config.encoder.model_dump(),
+        "data": config.data.model_dump(exclude={"crop_scale"}),
+        "mask": config.mask.model_dump(exclude={
+            "include_last_position", "num_enc_masks", "num_pred_masks", "allow_overlap",
+        }),
+        "predictor": config.predictor.model_dump(exclude={"init_std", "dropout"}),
+    }
+
+
 def evaluate_intensity_heads(
     checkpoints: dict[str, Path], data_dir: Path, settings: Evaluation,
 ) -> dict[str, dict[str, float]]:
@@ -209,14 +221,25 @@ def evaluate_intensity_heads(
             or cfg.training.intensity.experiment != "baseline"):
         raise ValueError(f"Expected an unaugmented two-layer BMAD reference in {baseline}")
     heads = {"baseline": run.predictor}
+    reference = _shared_settings(cfg)
     for name, path in checkpoints.items():
         if name == "baseline":
             continue
         other, state = _load_predictor(path)
-        if (other.training.intensity.experiment != name or state["split_digest"] != run.digest
-                or other.encoder != cfg.encoder or other.data != cfg.data
-                or other.mask != cfg.mask or other.predictor != cfg.predictor):
-            raise ValueError(f"Incompatible experiment, split or model settings in {path}")
+        differences = []
+        if other.training.intensity.experiment != name:
+            differences.append(
+                f"training.intensity.experiment={other.training.intensity.experiment!r}, expected {name!r}"
+            )
+        if state["split_digest"] != run.digest:
+            differences.append("split_digest differs from baseline (training/validation files or order)")
+        for section, fields in _shared_settings(other).items():
+            for key, value in fields.items():
+                expected = reference[section][key]
+                if value != expected:
+                    differences.append(f"{section}.{key}={value!r}, baseline={expected!r}")
+        if differences:
+            raise ValueError(f"Incompatible {name} checkpoint {path}\n" + "\n".join(differences))
         head = JEPAPredictor(run.encoder.output_dim, cfg.grid_size, **other.predictor.model_dump())
         head.load_state_dict(state["predictor"])
         heads[name] = head.to(run.device).eval()
