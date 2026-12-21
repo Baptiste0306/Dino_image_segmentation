@@ -1,8 +1,12 @@
 import csv
 import hashlib
 import json
+from contextlib import ExitStack
 from pathlib import Path
+from shutil import copyfile
+from tempfile import TemporaryDirectory, TemporaryFile
 from time import perf_counter
+from typing import BinaryIO
 
 import numpy as np
 import torch
@@ -23,7 +27,6 @@ from src.evaluation.visualization import (
 )
 from src.inference.anomaly_maps import foreground, restore_map
 from src.inference.jepa import JEPAInference
-from src.models.predictor import JEPAPredictor
 from src.training.train import build_models
 
 
@@ -44,9 +47,10 @@ def _sync(device: torch.device) -> None:
         torch.cuda.synchronize(device)
 
 
-def _load_predictor(checkpoint: Path) -> tuple[Config, dict]:
+def _load_predictor(checkpoint: Path, *, mmap: bool = False) -> tuple[Config, dict]:
     """Validate metadata before sharing an encoder or loading predictor weights."""
-    state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    state = torch.load(checkpoint, map_location="cpu", weights_only=True, mmap=mmap)
+    state = {key: state[key] for key in ("config", "backbone", "split_digest", "predictor")}
     saved = Config.model_validate(state["config"])
     path = checkpoint.parent / "config.yaml"
     config = load_config(path) if path.is_file() else saved
@@ -213,25 +217,45 @@ def _shared_settings(config: Config) -> dict:
 def evaluate_intensity_heads(
     checkpoints: dict[str, Path], data_dir: Path, settings: Evaluation,
 ) -> dict[str, dict[str, float]]:
-    """Evaluate the BMAD intensity variants with one DINOv3 and one test loader."""
-    baseline = checkpoints["baseline"]
-    run = Comparison(baseline.parent, data_dir, baseline.name, settings)
-    cfg = run.config
-    if (cfg.data.dataset != "bmad" or cfg.predictor.depth != 2
-            or cfg.training.intensity.experiment != "baseline"):
-        raise ValueError(f"Expected an unaugmented two-layer BMAD reference in {baseline}")
-    heads = {"baseline": run.predictor}
+    """Stage predictor weights on local disk before building the single resident model."""
+    with TemporaryDirectory() as temp:
+        scratch = Path(temp)
+        weights = {}
+        metadata = {}
+        for i, (name, path) in enumerate(checkpoints.items()):
+            print(f"Preparing {name}", flush=True)
+            folder = scratch / str(i)
+            folder.mkdir()
+            local = folder / "checkpoint.pt"
+            copyfile(path, local)
+            config_path = path.parent / "config.yaml"
+            if config_path.is_file():
+                copyfile(config_path, folder / "config.yaml")
+            # Map the original checkpoint locally so AdamW tensors never need to be read.
+            config, state = _load_predictor(local, mmap=True)
+            if config.training.intensity.experiment != name:
+                raise ValueError(f"{path}: training.intensity.experiment="
+                                 f"{config.training.intensity.experiment!r}, expected {name!r}")
+            metadata[name] = (config, state["split_digest"])
+            weights[name] = folder / "weights.pt"
+            torch.save(state["predictor"], weights[name])
+            del state
+            local.unlink()
+        return _evaluate_heads(weights, metadata, data_dir, settings)
+
+
+def _evaluate_heads(
+    weights: dict[str, Path], metadata: dict[str, tuple[Config, str]],
+    data_dir: Path, settings: Evaluation,
+) -> dict[str, dict[str, float]]:
+    cfg, split = metadata["baseline"]
+    cfg.evaluation = settings
+    if cfg.data.dataset != "bmad" or cfg.predictor.depth != 2:
+        raise ValueError("Expected an unaugmented two-layer BMAD reference")
     reference = _shared_settings(cfg)
-    for name, path in checkpoints.items():
-        if name == "baseline":
-            continue
-        other, state = _load_predictor(path)
+    for name, (other, digest) in metadata.items():
         differences = []
-        if other.training.intensity.experiment != name:
-            differences.append(
-                f"training.intensity.experiment={other.training.intensity.experiment!r}, expected {name!r}"
-            )
-        if state["split_digest"] != run.digest:
+        if digest != split:
             differences.append("split_digest differs from baseline (training/validation files or order)")
         for section, fields in _shared_settings(other).items():
             for key, value in fields.items():
@@ -239,44 +263,75 @@ def evaluate_intensity_heads(
                 if value != expected:
                     differences.append(f"{section}.{key}={value!r}, baseline={expected!r}")
         if differences:
-            raise ValueError(f"Incompatible {name} checkpoint {path}\n" + "\n".join(differences))
-        head = JEPAPredictor(run.encoder.output_dim, cfg.grid_size, **other.predictor.model_dump())
-        head.load_state_dict(state["predictor"])
-        heads[name] = head.to(run.device).eval()
-        del state
+            raise ValueError(f"Incompatible {name} checkpoint\n" + "\n".join(differences))
 
-    test = test_dataset(cfg, data_dir, run.train_paths + run.val_paths)
+    train_paths, val_paths = training_paths(cfg, data_dir, split)
+    test = test_dataset(cfg, data_dir, train_paths + val_paths)
+    encoder, predictor = build_models(cfg)
+    predictor.eval()
+    device = next(encoder.parameters()).device
+    jepa = JEPAInference(cfg, device)
     loader = DataLoader(test, batch_size=settings.batch_size, collate_fn=list)
-    grids, geometry, masks, labels = [], [], [], []
     post = settings.postprocessing
-    for batch in tqdm(loader, desc="BMAD | shared DINOv3"):
-        images = torch.stack([item.image for item in batch]).to(run.device)
-        full = run.encoder(images)
-        grids.append(run.jepa.score_heads(images, full, run.encoder, list(heads.values())).cpu())
-        for item in batch:
-            roi = foreground(item.original, post.exclude_background)
-            if not roi.any():
-                raise ValueError(f"Empty foreground in {item.name}")
-            geometry.append((item.box, roi))
-            masks.append(item.mask[roi])
-            labels.append(item.label)
+    labels = []
+    maxima = {name: [] for name in weights}
+    with ExitStack() as stack:
+        # Split raw pixel scores by class on local disk, never retaining test images.
+        files = {name: (stack.enter_context(TemporaryFile()), stack.enter_context(TemporaryFile()))
+                 for name in weights}
+        for batch in tqdm(loader, desc="BMAD | shared DINOv3"):
+            images = torch.stack([item.image for item in batch]).to(device)
+            grids = jepa.score_sequential(
+                images, encoder(images), encoder, predictor, list(weights.values())
+            ).cpu()
+            for item, item_grids in zip(batch, grids.transpose(0, 1), strict=True):
+                roi = foreground(item.original, post.exclude_background)
+                if not roi.any():
+                    raise ValueError(f"Empty foreground in {item.name}")
+                truth = item.mask[roi]
+                labels.append(item.label)
+                for name, grid in zip(weights, item_grids, strict=True):
+                    pixels = restore_map(grid, item.box, roi, post, cfg.data.crop_size)[roi]
+                    if not np.isfinite(pixels).all():
+                        raise FloatingPointError(f"Invalid scores for {item.name}")
+                    positive, negative = files[name]
+                    pixels[truth].tofile(positive)
+                    pixels[~truth].tofile(negative)
+                    maxima[name].append(pixels.max())
 
-    # Keep compact grids for all heads, but restore only one head's pixel scores at a time.
-    truth = np.concatenate(masks)
-    del masks
-    results = {}
-    for name, head_grids in zip(heads, torch.cat(grids, dim=1), strict=True):
-        values = np.empty(truth.size, dtype=np.float32)
-        maxima = []
-        offset = 0
-        for grid, (box, roi) in zip(head_grids, geometry, strict=True):
-            pixels = restore_map(grid, box, roi, post, cfg.data.crop_size)[roi]
-            values[offset:offset + pixels.size] = pixels
-            offset += pixels.size
-            maxima.append(pixels.max())
-        results[name] = _aurocs(truth, values, labels, maxima)
-        del values
-    return results
+        del encoder, predictor, jepa
+        if len(set(labels)) != 2:
+            raise ValueError("Image AUROC requires both classes")
+        return {name: _disk_aurocs(*files[name], labels, maxima[name])
+                for name in tqdm(weights, desc="AUROC")}
+
+
+def _disk_aurocs(
+    positive: BinaryIO, negative: BinaryIO, labels: list[int], maxima: list[float],
+) -> dict[str, float]:
+    """Count positive-negative wins and half ties exactly, scanning negatives in chunks."""
+    if not positive.tell() or not negative.tell():
+        raise ValueError("Pixel AUROC requires both classes")
+    pos = np.memmap(positive, dtype=np.float32, mode="r+")
+    neg = np.memmap(negative, dtype=np.float32, mode="r")
+    limits = {"min": float(min(pos.min(), neg.min())), "max": float(max(maxima))}
+    chunk = 1_000_000
+    for start in range(0, len(pos), chunk):
+        part = pos[start:start + chunk]
+        part[:] = normalize(part, limits)
+    pos.sort()
+    wins = 0
+    for start in range(0, len(neg), chunk):
+        values = normalize(neg[start:start + chunk], limits)
+        values.sort()
+        # Positive scores greater than a negative win twice, equal ones win once.
+        wins += 2 * len(values) * len(pos)
+        wins -= int(pos.searchsorted(values, side="left").sum())
+        wins -= int(pos.searchsorted(values, side="right").sum())
+    return {
+        "pixel_auroc": wins / (2 * len(pos) * len(neg)),
+        "image_auroc": float(roc_auc_score(labels, normalize(np.asarray(maxima), limits))),
+    }
 
 
 def _save_scores(run: Comparison, test: EvaluationDataset, folder: Path) -> None:

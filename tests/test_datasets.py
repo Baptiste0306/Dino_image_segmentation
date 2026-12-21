@@ -1,4 +1,5 @@
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -82,7 +83,9 @@ def test_shared_heads(bmad: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         expected = {name: evaluate_jepa(path, bmad, cfg.evaluation) for name, path in paths.items()}
         separate = calls.copy()
         calls.clear()
-        actual = evaluate_intensity_heads(paths, bmad, cfg.evaluation)
+        with patch("src.evaluation.evaluate.build_models", wraps=build_models) as build:
+            actual = evaluate_intensity_heads(paths, bmad, cfg.evaluation)
+            build.assert_called_once()
     assert calls and calls * 5 == separate
     for name in paths:
         assert actual[name] == pytest.approx(expected[name])

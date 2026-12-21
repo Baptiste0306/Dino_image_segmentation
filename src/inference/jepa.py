@@ -1,6 +1,8 @@
 from collections import defaultdict
+from collections.abc import Iterator
 from contextlib import nullcontext
 from math import sqrt
+from pathlib import Path
 from random import Random
 
 import numpy as np
@@ -79,6 +81,41 @@ class JEPAInference:
         """Average L2 errors over all rectangles containing each patch."""
         return self.score_heads(images, full, encoder, [predictor])[0]
 
+    def _contexts(
+        self, images: Tensor, encoder: DINOv3Encoder,
+    ) -> Iterator[tuple[Tensor, Tensor, Tensor, Tensor]]:
+        for target, visible_indices in self.batches:
+            context = visible_indices.repeat_interleave(len(images), dim=0)
+            indices = target.repeat_interleave(len(images), dim=0)
+            visible = encoder(images.repeat(len(target), 1, 1, 1), context)
+            yield target, context, indices, visible
+
+    @staticmethod
+    def _accumulate(
+        predictor: JEPAPredictor, inputs: tuple[Tensor, Tensor, Tensor, Tensor],
+        expected: Tensor, sums: Tensor,
+    ) -> None:
+        target, context, indices, visible = inputs
+        batch = len(sums)
+        prediction = predictor(visible, [context], [indices])
+        prediction = prediction.view(len(target), batch, target.size(1), -1).transpose(0, 1)
+        errors = torch.linalg.vector_norm(prediction - expected, dim=-1)
+        sums.scatter_add_(1, target.flatten().expand(batch, -1), errors.flatten(1))
+
+    @torch.inference_mode()
+    def score_sequential(
+        self, images: Tensor, full: Tensor, encoder: DINOv3Encoder,
+        predictor: JEPAPredictor, weights: list[Path],
+    ) -> Tensor:
+        """Reuse only this batch's embeddings while swapping a single head's weights."""
+        contexts = list(self._contexts(images, encoder))
+        sums = full.new_zeros(len(weights), len(images), self.side**2)
+        for i, path in enumerate(weights):
+            predictor.load_state_dict(torch.load(path, map_location="cpu", weights_only=True, mmap=True))
+            for inputs in contexts:
+                self._accumulate(predictor, inputs, full[:, inputs[0]], sums[i])
+        return (sums / self.coverage.clamp_min(1)).view(len(weights), len(images), self.side, self.side)
+
     @torch.inference_mode()
     def score_heads(
         self, images: Tensor, full: Tensor, encoder: DINOv3Encoder,
@@ -92,21 +129,13 @@ class JEPAInference:
             main = torch.cuda.current_stream(images.device)
             while len(self.streams) < len(predictors):
                 self.streams.append(torch.cuda.Stream(device=images.device))
-        for target, visible_indices in self.batches:
-            # Flatten [rectangles, images] in mask-first order for both branches.
-            context = visible_indices.repeat_interleave(batch, dim=0)
-            indices = target.repeat_interleave(batch, dim=0)
-            visible = encoder(images.repeat(len(target), 1, 1, 1), context)
-            expected = full[:, target]
-            patches = target.flatten().expand(batch, -1)
+        for inputs in self._contexts(images, encoder):
+            expected = full[:, inputs[0]]
             for i, predictor in enumerate(predictors):
                 if main is not None:
                     self.streams[i].wait_stream(main)
                 with torch.cuda.stream(self.streams[i]) if main is not None else nullcontext():
-                    prediction = predictor(visible, [context], [indices])
-                    prediction = prediction.view(len(target), batch, target.size(1), -1).transpose(0, 1)
-                    errors = torch.linalg.vector_norm(prediction - expected, dim=-1)
-                    sums[i].scatter_add_(1, patches, errors.flatten(1))
+                    self._accumulate(predictor, inputs, expected, sums[i])
             # Join before the main stream can reuse the shared input buffers.
             if main is not None:
                 for stream in self.streams[:len(predictors)]:

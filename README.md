@@ -86,11 +86,15 @@ ImageNet normalization follows. Both JEPA passes use this same tensor.
 Keep the baseline seed, split, masking, optimizer and model settings for all
 runs. Resume uses the saved configuration, including sampling ranges.
 Step 7 loads DINOv3 once and processes the official BMAD test split once.
-All five heads share the full and masked embeddings of each batch. Each
-head uses a separate CUDA stream when available. CPU runs share embeddings
-and execute the heads sequentially. The evaluator checks the training split,
+The notebook uses one image and one mask per forward pass. Checkpoints
+are staged one at a time on local disk, keeping only predictor weights.
+One predictor loads each set of weights in turn and reuses the current
+image's full and masked embeddings. The evaluator checks the training split,
 preprocessing, architecture, masks and intensity presets before sharing inputs.
-It stores small patch grids and restores one head's pixel scores at a time.
+Temporary files hold the five sets of raw scores (20 bytes per ROI pixel
+across all heads). The pixel AUROC uses exact pair counts with half credit
+for tied scores, processing negative pixels in blocks. This trades disk
+I/O and speed for lower RAM and GPU memory use.
 Pixel AUROC pools ROI pixels and image AUROC uses each
 slice's maximum. Step 8 writes both AUROCs and their differences from the
 reference in percentage points to `intensity/comparison.csv`. Validation
