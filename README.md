@@ -18,9 +18,11 @@ Open [intensity_benchmark.ipynb](notebooks/intensity_benchmark.ipynb) once this 
 on GitHub. Use Python 3.11+ and a CUDA runtime. Accept the DINOv3 model
 license, store a read token as `HF_TOKEN` in Colab Secrets and allow the
 notebook to access it. Keep outputs private and clear them before sharing.
-Choose BMAD or MedIAnomaly in step 5. The notebook mounts Drive and
-extracts the selected archive to local runtime storage. Run all cells for
-the full comparison. For a single training run in Python use the following.
+The notebook mounts Drive and extracts BMAD to local runtime storage.
+For saved checkpoints run steps 1 through 5, then 7 and 8. Step 6 trains
+or resumes the four augmented variants if needed.
+
+For a single training run in Python use the following.
 
 ```python
 from src.config import load_config
@@ -59,15 +61,16 @@ backward passes without optimizer updates.
 
 ## Training intensity experiments
 
-On branch `transfo_intensity_benchmark`, step 6 trains the baseline and all
-four presets in sequence. Set `include_baseline = False` for just the four
-augmented runs. Each run overrides only `training.intensity.experiment`
-for the selected dataset. [default.yaml](configs/default.yaml) defines the
-sampling ranges. Older checkpoints default to the unaugmented baseline.
+The notebook reads the two-layer unaugmented reference from
+`/content/drive/MyDrive/project_MADJEPA/bmad/experiment_correction_blocs/best_checkpoint.pt`.
+It never trains or overwrites that reference. The checkpoint contains the
+model configuration, so a separate YAML file is optional. When present it
+must match the checkpoint. Older snapshots default to no augmentation.
+[default.yaml](configs/default.yaml) defines the sampling ranges.
 
-| Preset | Operations in order | Folder under `project_MADJEPA/<dataset>/` |
+| Preset | Operations in order | Folder under `project_MADJEPA/bmad/` |
 | --- | --- | --- |
-| baseline | None | `intensity/baseline` |
+| baseline | None | `experiment_correction_blocs` |
 | EXP-01 | Brightness | `intensity/EXP-01` |
 | EXP-02 | Contrast | `intensity/EXP-02` |
 | EXP-03 | Gamma | `intensity/EXP-03` |
@@ -82,13 +85,13 @@ ImageNet normalization follows. Both JEPA passes use this same tensor.
 
 Keep the baseline seed, split, masking, optimizer and model settings for all
 runs. Resume uses the saved configuration, including sampling ranges.
-Step 7 evaluates each best checkpoint in its own `evaluation_madjepa` folder.
-Step 8 writes `comparison.csv` and `validation.png` under the series folder
-(default `intensity`). Use a new series for changed settings or data.
-Validation, K-Means
-fitting and test inference use the original deterministic preprocessing.
-Compare the same best-validation checkpoints using pixel and image AUROC
-and AP. Training losses reflect different input distributions.
+Step 7 runs JEPA alone on the official BMAD test split with identical
+evaluation settings. It checks the dataset, depth and intensity preset for
+each checkpoint. Pixel AUROC pools ROI pixels and image AUROC uses each
+slice's maximum. Step 8 writes both AUROCs and their differences from the
+reference in percentage points to `intensity/comparison.csv`. Validation
+curves are included when training logs are available. The separate Python
+API below still supports a full comparison with K-Means.
 
 ## Configuration
 
@@ -356,7 +359,7 @@ to normal embedding clusters? A high error is an anomaly hypothesis, not a
 clinical diagnosis. A patient with a tumor can have slices without visible
 lesions.
 
-Use step 7 of the intensity notebook or call the evaluation function directly.
+Call the evaluation function directly for the two-method report.
 Fresh inference requires the repository revision with the evaluation code, access
 to the same Hugging Face model, the extracted local data and the experiment's
 `config.yaml` and `best_checkpoint.pt`. No training session is required.
@@ -531,5 +534,5 @@ from src.evaluation.visualization import random_slices
 display(random_slices(output_dir, n=5, seed=None))
 ```
 
-If inference has finished but the report is missing, step 7 calls
+To rebuild a missing two-method report after inference, call
 `evaluate_saved(output_dir, output_dir / "cpu_replay")` on the saved maps.

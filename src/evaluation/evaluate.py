@@ -7,6 +7,7 @@ from time import perf_counter
 import numpy as np
 import torch
 import yaml
+from sklearn.metrics import roc_auc_score
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
@@ -48,11 +49,12 @@ class Comparison:
     def __init__(
         self, experiment_dir: Path, data_dir: Path, checkpoint: str, settings: Evaluation | None = None
     ) -> None:
-        config = load_config(experiment_dir / "config.yaml")
-        if settings is not None:
-            config.evaluation = settings
         state = torch.load(experiment_dir / checkpoint, map_location="cpu", weights_only=True)
         saved = Config.model_validate(state["config"])
+        path = experiment_dir / "config.yaml"
+        config = load_config(path) if path.is_file() else saved
+        if settings is not None:
+            config.evaluation = settings
         if saved.model_dump(exclude={"evaluation"}) != config.model_dump(exclude={"evaluation"}):
             raise ValueError("Experiment and checkpoint training settings differ")
         if state["backbone"] != config.encoder.model_name:
@@ -149,6 +151,41 @@ class Comparison:
                 if self.device.type == "cuda" else None,
             }
         return results
+
+
+def evaluate_jepa(
+    checkpoint: Path, data_dir: Path, settings: Evaluation,
+    *, expected_experiment: str | None = None,
+) -> dict[str, float]:
+    """Score only JEPA on the official test slices without fitting K-Means."""
+    run = Comparison(checkpoint.parent, data_dir, checkpoint.name, settings)
+    cfg = run.config
+    if expected_experiment is not None and (
+        cfg.data.dataset != "bmad" or cfg.predictor.depth != 2
+        or cfg.training.intensity.experiment != expected_experiment
+    ):
+        raise ValueError(f"Expected BMAD, depth 2 and {expected_experiment} in {checkpoint}")
+    test = test_dataset(cfg, data_dir, run.train_paths + run.val_paths)
+    loader = DataLoader(test, batch_size=settings.batch_size, collate_fn=list)
+    masks, scores, labels, maxima = [], [], [], []
+    for batch in tqdm(loader, desc="JEPA test"):
+        for item in run.maps(batch, methods=("JEPA",)):
+            values = item.maps["JEPA"][item.roi]
+            masks.append(item.mask[item.roi])
+            scores.append(values)
+            labels.append(item.label)
+            maxima.append(values.max())
+
+    truth = np.concatenate(masks)
+    values = np.concatenate(scores)
+    del masks, scores
+    if not truth.any() or truth.all() or len(set(labels)) != 2:
+        raise ValueError("AUROC requires both classes at pixel and image level")
+    limits = {"min": float(values.min()), "max": float(values.max())}
+    return {
+        "pixel_auroc": float(roc_auc_score(truth, normalize(values, limits))),
+        "image_auroc": float(roc_auc_score(labels, normalize(np.asarray(maxima), limits))),
+    }
 
 
 def _save_scores(run: Comparison, test: EvaluationDataset, folder: Path) -> None:

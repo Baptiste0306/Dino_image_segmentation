@@ -17,7 +17,7 @@ from src.data.dataset import build_dataloaders
 from src.evaluation.borders import compare_borders
 from src.evaluation.data import test_dataset as read_test
 from src.evaluation.scores import SavedScores, normalize
-from src.evaluation.evaluate import _save_scores, evaluate, evaluate_saved
+from src.evaluation.evaluate import _save_scores, evaluate, evaluate_jepa, evaluate_saved
 from src.evaluation.metrics import load_patch_statistics, patch_summary, ranking
 from src.evaluation.visualization import random_slices
 from src.inference.anomaly_maps import foreground, restore_map
@@ -311,6 +311,13 @@ def test_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         pytest.fail("A valid centroid cache should be reused")
     monkeypatch.setattr(KMeansAnomalyDetector, "fit", refuse_refit)
     results = evaluate(tmp_path, tmp_path)
+    standalone = tmp_path / "standalone"
+    standalone.mkdir()
+    checkpoint = standalone / "best_checkpoint.pt"
+    checkpoint.write_bytes((tmp_path / checkpoint.name).read_bytes())
+    scores = evaluate_jepa(checkpoint, tmp_path, cfg.evaluation)
+    for key in ("pixel_auroc", "image_auroc"):
+        assert scores[key] == pytest.approx(results["JEPA"][key])
     assert set(results) == {"JEPA", "K-Means"}
     assert not (output / "thresholds.json").exists()
     assert not list(output.glob("validation_*.npy")) and not list(output.glob("train_*.npy"))
