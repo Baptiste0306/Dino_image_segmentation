@@ -26,13 +26,18 @@ from src.training.optim import build_optimizer, update_schedules
 Metrics = dict[str, int | float | None]
 
 
-def build_models(config: Config) -> tuple[DINOv3Encoder, JEPAPredictor]:
-    """Load one frozen backbone and infer the predictor's output width."""
+def build_encoder(config: Config) -> DINOv3Encoder:
+    """Load the frozen backbone independently for embedding extraction."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     backbone = AutoModel.from_pretrained(config.encoder.model_name)
-    encoder = DINOv3Encoder(backbone, patch_size=config.mask.patch_size)
+    return DINOv3Encoder(backbone, patch_size=config.mask.patch_size).to(device)
+
+
+def build_models(config: Config) -> tuple[DINOv3Encoder, JEPAPredictor]:
+    """Load one frozen backbone and infer the predictor's output width."""
+    encoder = build_encoder(config)
     predictor = JEPAPredictor(encoder.output_dim, config.grid_size, **config.predictor.model_dump())
-    return encoder.to(device), predictor.to(device)
+    return encoder, predictor.to(next(encoder.parameters()).device)
 
 
 def _precision(config: Config) -> torch.dtype:

@@ -14,7 +14,8 @@ from src.evaluation.data import test_dataset as read_test, training_paths
 from src.evaluation.evaluate import evaluate_intensity_heads, evaluate_jepa
 from src.inference.anomaly_maps import foreground
 from src.models.dinov3_encoder import DINOv3Encoder
-from src.training.train import _split_digest, build_models
+from src.models.predictor import JEPAPredictor
+from src.training.train import _split_digest, build_encoder, build_models
 
 
 @pytest.fixture
@@ -83,12 +84,25 @@ def test_shared_heads(bmad: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         expected = {name: evaluate_jepa(path, bmad, cfg.evaluation) for name, path in paths.items()}
         separate = calls.copy()
         calls.clear()
-        with patch("src.evaluation.evaluate.build_models", wraps=build_models) as build:
+        loads = []
+        load = JEPAPredictor.load_state_dict
+
+        def count_load(self, weights):
+            loads.append(id(self))
+            return load(self, weights)
+
+        monkeypatch.setattr(JEPAPredictor, "load_state_dict", count_load)
+        with patch("src.evaluation.evaluate.build_encoder", wraps=build_encoder) as build:
             actual = evaluate_intensity_heads(paths, bmad, cfg.evaluation)
             build.assert_called_once()
+    assert len(loads) == len(paths) and len(set(loads)) == 1
     assert calls and calls * 5 == separate
     for name in paths:
         assert actual[name] == pytest.approx(expected[name])
+    with patch("src.evaluation.evaluate.disk_usage") as usage:
+        usage.return_value.free = 0
+        with pytest.warns(UserWarning, match="overlap"), pytest.raises(OSError, match="disk space"):
+            evaluate_intensity_heads(paths, bmad, cfg.evaluation)
     with pytest.raises(ValueError, match="training.intensity.experiment='EXP-02', expected 'EXP-01'"):
         evaluate_intensity_heads({**paths, "EXP-01": paths["EXP-02"]}, bmad, cfg.evaluation)
     state = torch.load(paths["EXP-01"], map_location="cpu", weights_only=True)

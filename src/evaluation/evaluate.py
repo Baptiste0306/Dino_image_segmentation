@@ -1,9 +1,8 @@
 import csv
 import hashlib
 import json
-from contextlib import ExitStack
 from pathlib import Path
-from shutil import copyfile
+from shutil import copyfile, disk_usage
 from tempfile import TemporaryDirectory, TemporaryFile
 from time import perf_counter
 from typing import BinaryIO
@@ -11,6 +10,7 @@ from typing import BinaryIO
 import numpy as np
 import torch
 import yaml
+from PIL import Image
 from sklearn.metrics import roc_auc_score
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
@@ -27,7 +27,8 @@ from src.evaluation.visualization import (
 )
 from src.inference.anomaly_maps import foreground, restore_map
 from src.inference.jepa import JEPAInference
-from src.training.train import build_models
+from src.models.predictor import JEPAPredictor
+from src.training.train import build_encoder, build_models
 
 
 def _csv(path: Path, rows: list[dict]) -> None:
@@ -241,12 +242,12 @@ def evaluate_intensity_heads(
             torch.save(state["predictor"], weights[name])
             del state
             local.unlink()
-        return _evaluate_heads(weights, metadata, data_dir, settings)
+        return _evaluate_heads(weights, metadata, data_dir, settings, scratch)
 
 
 def _evaluate_heads(
     weights: dict[str, Path], metadata: dict[str, tuple[Config, str]],
-    data_dir: Path, settings: Evaluation,
+    data_dir: Path, settings: Evaluation, scratch: Path,
 ) -> dict[str, dict[str, float]]:
     cfg, split = metadata["baseline"]
     cfg.evaluation = settings
@@ -267,43 +268,66 @@ def _evaluate_heads(
 
     train_paths, val_paths = training_paths(cfg, data_dir, split)
     test = test_dataset(cfg, data_dir, train_paths + val_paths)
-    encoder, predictor = build_models(cfg)
-    predictor.eval()
+    encoder = build_encoder(cfg)
     device = next(encoder.parameters()).device
+    width = encoder.output_dim
     jepa = JEPAInference(cfg, device)
     loader = DataLoader(test, batch_size=settings.batch_size, collate_fn=list)
-    post = settings.postprocessing
-    labels = []
-    maxima = {name: [] for name in weights}
-    with ExitStack() as stack:
-        # Split raw pixel scores by class on local disk, never retaining test images.
-        files = {name: (stack.enter_context(TemporaryFile()), stack.enter_context(TemporaryFile()))
-                 for name in weights}
-        for batch in tqdm(loader, desc="BMAD | shared DINOv3"):
-            images = torch.stack([item.image for item in batch]).to(device)
-            grids = jepa.score_sequential(
-                images, encoder(images), encoder, predictor, list(weights.values())
-            ).cpu()
-            for item, item_grids in zip(batch, grids.transpose(0, 1), strict=True):
-                roi = foreground(item.original, post.exclude_background)
-                if not roi.any():
-                    raise ValueError(f"Empty foreground in {item.name}")
-                truth = item.mask[roi]
-                labels.append(item.label)
-                for name, grid in zip(weights, item_grids, strict=True):
-                    pixels = restore_map(grid, item.box, roi, post, cfg.data.crop_size)[roi]
+    pixels = 0
+    for path in test.paths:
+        with Image.open(path) as image:
+            pixels += image.width * image.height
+    # FP32 embeddings, two boolean masks and one head's FP32 score per pixel.
+    required = len(test) * jepa.tokens_per_image * width * 4 + pixels * 6 + len(loader) * 65536
+    free = disk_usage(scratch).free
+    print(f"Local cache + scores: ~{required / 2**30:.2f} GiB, free: {free / 2**30:.2f} GiB")
+    if required > free:
+        raise OSError("Insufficient local disk space for the BMAD embedding cache")
+
+    start = perf_counter()
+    files = []
+    for i, batch in enumerate(tqdm(loader, desc="1/2 | DINOv3 extraction")):
+        images = torch.stack([item.image for item in batch]).to(device)
+        geometry = []
+        for item in batch:
+            roi = foreground(item.original, settings.postprocessing.exclude_background)
+            if not roi.any():
+                raise ValueError(f"Empty foreground in {item.name}")
+            geometry.append((item.box, item.label, torch.from_numpy(roi), torch.from_numpy(item.mask)))
+        path = scratch / f"batch_{i}.pt"
+        torch.save((jepa.extract(images, encoder), geometry), path)
+        files.append(path)
+    del encoder
+    print(f"DINOv3 + cache: {perf_counter() - start:.1f} s", flush=True)
+
+    predictor = JEPAPredictor(width, cfg.grid_size, **cfg.predictor.model_dump()).to(device).eval()
+    results = {}
+    for name, path in weights.items():
+        start = perf_counter()
+        predictor.load_state_dict(torch.load(path, map_location="cpu", weights_only=True, mmap=True))
+        labels, maxima = [], []
+        with TemporaryFile(dir=scratch) as positive, TemporaryFile(dir=scratch) as negative:
+            for file in tqdm(files, desc=f"2/2 | {name}"):
+                packed, geometry = torch.load(file, map_location="cpu", weights_only=True, mmap=True)
+                grids = jepa.score_cached(packed.to(device), len(geometry), predictor).cpu()
+                del packed
+                for grid, (box, label, region, mask) in zip(grids, geometry, strict=True):
+                    roi = region.numpy()
+                    truth = mask.numpy()[roi]
+                    pixels = restore_map(grid, box, roi, settings.postprocessing, cfg.data.crop_size)[roi]
                     if not np.isfinite(pixels).all():
-                        raise FloatingPointError(f"Invalid scores for {item.name}")
-                    positive, negative = files[name]
+                        raise FloatingPointError(f"Invalid scores for {name} in {file.name}")
                     pixels[truth].tofile(positive)
                     pixels[~truth].tofile(negative)
-                    maxima[name].append(pixels.max())
-
-        del encoder, predictor, jepa
-        if len(set(labels)) != 2:
-            raise ValueError("Image AUROC requires both classes")
-        return {name: _disk_aurocs(*files[name], labels, maxima[name])
-                for name in tqdm(weights, desc="AUROC")}
+                    labels.append(label)
+                    maxima.append(pixels.max())
+            if len(set(labels)) != 2:
+                raise ValueError("Image AUROC requires both classes")
+            print(f"{name} inference + maps: {perf_counter() - start:.1f} s", flush=True)
+            start = perf_counter()
+            results[name] = _disk_aurocs(positive, negative, labels, maxima)
+            print(f"{name} AUROC: {perf_counter() - start:.1f} s | {results[name]}", flush=True)
+    return results
 
 
 def _disk_aurocs(

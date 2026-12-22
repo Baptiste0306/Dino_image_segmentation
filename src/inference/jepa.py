@@ -2,7 +2,6 @@ from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import nullcontext
 from math import sqrt
-from pathlib import Path
 from random import Random
 
 import numpy as np
@@ -102,19 +101,36 @@ class JEPAInference:
         errors = torch.linalg.vector_norm(prediction - expected, dim=-1)
         sums.scatter_add_(1, target.flatten().expand(batch, -1), errors.flatten(1))
 
+    @property
+    def tokens_per_image(self) -> int:
+        return self.side**2 + sum(context.numel() for _, context in self.batches)
+
     @torch.inference_mode()
-    def score_sequential(
-        self, images: Tensor, full: Tensor, encoder: DINOv3Encoder,
-        predictor: JEPAPredictor, weights: list[Path],
-    ) -> Tensor:
-        """Reuse only this batch's embeddings while swapping a single head's weights."""
-        contexts = list(self._contexts(images, encoder))
-        sums = full.new_zeros(len(weights), len(images), self.side**2)
-        for i, path in enumerate(weights):
-            predictor.load_state_dict(torch.load(path, map_location="cpu", weights_only=True, mmap=True))
-            for inputs in contexts:
-                self._accumulate(predictor, inputs, full[:, inputs[0]], sums[i])
-        return (sums / self.coverage.clamp_min(1)).view(len(weights), len(images), self.side, self.side)
+    def extract(self, images: Tensor, encoder: DINOv3Encoder) -> Tensor:
+        """Pack full and mask-first context embeddings into one contiguous CPU tensor."""
+        full = encoder(images)
+        width = full.shape[-1]
+        parts = [full.reshape(-1, width)]
+        for _, _, _, visible in self._contexts(images, encoder):
+            parts.append(visible.reshape(-1, width))
+        return torch.cat(parts).cpu()
+
+    @torch.inference_mode()
+    def score_cached(self, packed: Tensor, batch: int, predictor: JEPAPredictor) -> Tensor:
+        """Replay the same masks and image order used during extraction."""
+        if len(packed) != batch * self.tokens_per_image:
+            raise ValueError("Cached embedding count does not match the mask schedule")
+        offset = batch * self.side**2
+        full = packed[:offset].view(batch, self.side**2, -1)
+        sums = full.new_zeros(batch, self.side**2)
+        for target, visible_indices in self.batches:
+            context = visible_indices.repeat_interleave(batch, dim=0)
+            indices = target.repeat_interleave(batch, dim=0)
+            end = offset + context.numel()
+            visible = packed[offset:end].view(*context.shape, -1)
+            self._accumulate(predictor, (target, context, indices, visible), full[:, target], sums)
+            offset = end
+        return (sums / self.coverage.clamp_min(1)).view(batch, self.side, self.side)
 
     @torch.inference_mode()
     def score_heads(
