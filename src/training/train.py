@@ -24,15 +24,22 @@ from src.models.predictor import JEPAPredictor
 from src.training.optim import build_optimizer, update_schedules
 
 Metrics = dict[str, int | float | None]
+# Settings that do not affect the phase 1 predictor: they may differ from its checkpoint.
+NOT_PHASE1 = {"evaluation", "distillation"}
+
+
+def build_encoder(config: Config) -> DINOv3Encoder:
+    """Load the frozen DINOv3 backbone on the available device."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    backbone = AutoModel.from_pretrained(config.encoder.model_name)
+    return DINOv3Encoder(backbone, patch_size=config.mask.patch_size).to(device)
 
 
 def build_models(config: Config) -> tuple[DINOv3Encoder, JEPAPredictor]:
     """Load one frozen backbone and infer the predictor's output width."""
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    backbone = AutoModel.from_pretrained(config.encoder.model_name)
-    encoder = DINOv3Encoder(backbone, patch_size=config.mask.patch_size)
+    encoder = build_encoder(config)
     predictor = JEPAPredictor(encoder.output_dim, config.grid_size, **config.predictor.model_dump())
-    return encoder.to(device), predictor.to(device)
+    return encoder, predictor.to(next(encoder.parameters()).device)
 
 
 def _precision(config: Config) -> torch.dtype:
@@ -166,7 +173,7 @@ def load_checkpoint(
     state = torch.load(path, map_location="cpu", weights_only=True)
     # Evaluation settings do not affect training or older checkpoints.
     saved = Config.model_validate(state["config"])
-    if saved.model_dump(exclude={"evaluation"}) != config.model_dump(exclude={"evaluation"}):
+    if saved.model_dump(exclude=NOT_PHASE1) != config.model_dump(exclude=NOT_PHASE1):
         raise ValueError("Resume requires the original experiment configuration")
     if state["split_digest"] != split_digest or state["steps_per_epoch"] != len(loader):
         raise ValueError("The training or validation split has changed")
@@ -187,7 +194,7 @@ def load_checkpoint(
     return state
 
 
-def _write_metrics(folder: Path, history: list[Metrics]) -> None:
+def _write_metrics(folder: Path, history: list[Metrics], ylabel: str = "Smooth L1 loss") -> None:
     """Rebuild the CSV and plot from completed epochs, including after resume."""
     with (folder / "metrics.csv").open("w", newline="", encoding="utf-8") as file:
         writer = csv.DictWriter(file, fieldnames=list(history[0]))
@@ -197,7 +204,7 @@ def _write_metrics(folder: Path, history: list[Metrics]) -> None:
     axes = figure.subplots()
     for key, label in (("train_loss", "Train"), ("validation_loss", "Validation")):
         axes.plot([row["epoch"] for row in history], [row[key] for row in history], label=label)
-    axes.set(xlabel="Epoch", ylabel="Smooth L1 loss")
+    axes.set(xlabel="Epoch", ylabel=ylabel)
     axes.legend()
     figure.savefig(folder / "loss_curve.png")
 

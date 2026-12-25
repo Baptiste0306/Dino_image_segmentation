@@ -11,10 +11,10 @@ from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
 from src.baselines.kmeans import KMeansAnomalyDetector
-from src.config import Config, Evaluation, load_config
+from src.config import Config, Distillation, Evaluation, load_config
 from src.data.dataset import BraTSDataset
 from src.data.transforms import make_transforms
-from src.evaluation.scores import METHODS, SavedScores, SavedSlice, normalize
+from src.evaluation.scores import COMBINED, METHODS, PHASE2, SavedScores, SavedSlice, normalize
 from src.evaluation.data import EvaluationDataset, Slice, test_dataset, training_paths
 from src.evaluation.metrics import patch_summary, ranking
 from src.evaluation.visualization import (
@@ -22,7 +22,9 @@ from src.evaluation.visualization import (
 )
 from src.inference.anomaly_maps import foreground, restore_map
 from src.inference.jepa import JEPAInference
-from src.training.train import build_models
+from src.models.student import distillation_score
+from src.training.distill import build_student
+from src.training.train import NOT_PHASE1, build_models
 
 
 def _csv(path: Path, rows: list[dict]) -> None:
@@ -53,7 +55,7 @@ class Comparison:
             config.evaluation = settings
         state = torch.load(experiment_dir / checkpoint, map_location="cpu", weights_only=True)
         saved = Config.model_validate(state["config"])
-        if saved.model_dump(exclude={"evaluation"}) != config.model_dump(exclude={"evaluation"}):
+        if saved.model_dump(exclude=NOT_PHASE1) != config.model_dump(exclude=NOT_PHASE1):
             raise ValueError("Experiment and checkpoint training settings differ")
         if state["backbone"] != config.encoder.model_name:
             raise ValueError("Backbone reference differs from checkpoint")
@@ -68,6 +70,53 @@ class Comparison:
         self.encoder.eval()
         self.device = next(self.encoder.parameters()).device
         self.jepa = JEPAInference(config, self.device)
+        self.methods = METHODS
+        self.student = None
+        student = experiment_dir / "student" / "best_student.pt"
+        if student.exists():
+            self._load_student(student)
+
+    def _load_student(self, path: Path) -> None:
+        """Add the phase 2 methods when a student was trained in this experiment."""
+        state = torch.load(path, map_location="cpu", weights_only=True)
+        if state["split_digest"] != self.digest or state["backbone"] != self.config.encoder.model_name:
+            raise ValueError("The student was trained on another split or teacher")
+        settings = Distillation.model_validate(state["distillation"])
+        self.student = build_student(self.config, self.encoder.output_dim, settings)
+        self.student.load_state_dict(state["student"])
+        self.student.eval()
+        self.student_seconds = sum(row["seconds"] for row in state["history"])
+        self.weight = self.config.distillation.weight
+        self.methods = METHODS + PHASE2
+
+    def calibrate(self, folder: Path) -> None:
+        """Put JEPA and distillation on one scale with normal validation slices only.
+
+        Each map becomes (score - median) / (99th percentile - median), so neither test
+        images nor anomalies influence the combination.
+        """
+        loader = DataLoader(self.validation, batch_size=self.settings.batch_size, collate_fn=list)
+        pixels = {"JEPA": [], "Distillation": []}
+        for batch in tqdm(loader, desc="Calibration (normal validation)"):
+            for result in self.maps(batch, tuple(pixels)):
+                for name, values in pixels.items():
+                    # One pixel in 16 is plenty for two quantiles and keeps memory low.
+                    values.append(result.maps[name][result.roi][::16])
+        self.calibration = {}
+        for name, values in pixels.items():
+            median, high = np.percentile(np.concatenate(values), [50, 99])
+            self.calibration[name] = {"median": float(median), "p99": float(high)}
+        _json(folder / "calibration.json", {"weight": self.weight, **self.calibration})
+
+    def combine(self, maps: dict[str, np.ndarray], roi: np.ndarray) -> np.ndarray:
+        """(1 - weight) x calibrated JEPA + weight x calibrated distillation."""
+        scaled = {}
+        for name, values in self.calibration.items():
+            spread = max(values["p99"] - values["median"], 1e-8)
+            scaled[name] = (maps[name] - values["median"]) / spread
+        result = (1 - self.weight) * scaled["JEPA"] + self.weight * scaled["Distillation"]
+        result[~roi] = 0
+        return result.astype(np.float32)
 
     def fit_baseline(self, folder: Path) -> float:
         """Reuse only centroids from the same split, backbone, transforms and fit settings."""
@@ -103,15 +152,20 @@ class Comparison:
         return seconds
 
     @torch.inference_mode()
-    def maps(self, batch: list[Slice], methods: tuple[str, ...] = METHODS) -> list[SavedSlice]:
-        """Run the full encoder once, including when both methods are requested."""
+    def maps(self, batch: list[Slice], methods: tuple[str, ...] | None = None) -> list[SavedSlice]:
+        """Run the full encoder once, whatever the number of methods requested."""
+        methods = methods or self.methods
+        needed = set(methods) | ({"JEPA", "Distillation"} if COMBINED in methods else set())
         images = torch.stack([item.image for item in batch]).to(self.device)
         full = self.encoder(images)
         grids = {}
-        if "K-Means" in methods:
+        if "K-Means" in needed:
             grids["K-Means"] = self.kmeans.score(full).cpu()
-        if "JEPA" in methods:
+        if "JEPA" in needed:
             grids["JEPA"] = self.jepa.score(images, full, self.encoder, self.predictor).cpu()
+        if "Distillation" in needed:
+            side = self.config.grid_size
+            grids["Distillation"] = distillation_score(self.student, images, full, side).cpu()
         post = self.settings.postprocessing
         size = self.config.data.crop_size
         results = []
@@ -120,10 +174,13 @@ class Comparison:
             if not roi.any():
                 raise ValueError(f"Empty foreground in {item.name}")
             maps = {key: restore_map(grid[i], item.box, roi, post, size) for key, grid in grids.items()}
+            if COMBINED in methods:
+                maps[COMBINED] = self.combine(maps, roi)
+            maps = {key: maps[key] for key in methods}
             if not all(np.isfinite(value).all() for value in maps.values()):
                 raise FloatingPointError(f"Non-finite score in {item.name}")
             # Keep the original patch scores before any resizing or smoothing.
-            patches = {key: grid[i].numpy() for key, grid in grids.items()}
+            patches = {key: grid[i].numpy() for key, grid in grids.items() if key in methods}
             results.append(SavedSlice(item.name, item.label, item.original, item.mask, roi, maps, patches))
         return results
 
@@ -132,7 +189,7 @@ class Comparison:
         loader = DataLoader(self.validation, batch_size=self.settings.batch_size, collate_fn=list)
         batch = next(iter(loader))
         results = {}
-        for name in METHODS:
+        for name in self.methods:
             self.maps(batch, (name,))
             _sync(self.device)
             if self.device.type == "cuda":
@@ -156,7 +213,7 @@ def _save_scores(run: Comparison, test: EvaluationDataset, folder: Path) -> None
     maps_dir = folder / "anomaly_maps"
     maps_dir.mkdir(exist_ok=True)
     records = []
-    limits = {name: {"min": float("inf"), "max": float("-inf")} for name in METHODS}
+    limits = {name: {"min": float("inf"), "max": float("-inf")} for name in run.methods}
     loader = DataLoader(test, batch_size=run.settings.batch_size, collate_fn=list)
     for batch in tqdm(loader, desc="Test"):
         for item, result in zip(batch, run.maps(batch)):
@@ -206,12 +263,14 @@ def _report(source: Path, folder: Path, image_score: str | None = None) -> dict:
     coverage_figure(coverage).savefig(figures / "mask_coverage.png", dpi=300)
 
     labels = np.array([record["label"] for record in saved.records])
-    scores = {name: [] for name in METHODS}
+    # Methods saved with this evaluation: K-Means and JEPA, plus phase 2 if a student existed.
+    methods = list(saved.limits)
+    scores = {name: [] for name in methods}
     truth, rows, grids = [], [], []
     for item in tqdm(saved, desc="Read test scores"):
         grids.append(item.grids)
         truth.append(item.mask[item.roi])
-        for name in METHODS:
+        for name in methods:
             values = item.maps[name][item.roi]
             scores[name].append(values)
             rows.append({"slice": item.name, "label": item.label, "method": name,
@@ -223,7 +282,7 @@ def _report(source: Path, folder: Path, image_score: str | None = None) -> dict:
     # Image-level datasets (LAG) have no annotated pixel: skip pixel metrics and plots.
     pixel_level = bool(actual.any())
     results, curves, histograms = {}, {}, {}
-    for name in METHODS:
+    for name in methods:
         arrays = scores.pop(name)
         image_scores = np.array([reduce(a) for a in arrays])
         values = np.concatenate(arrays) if pixel_level else None
@@ -271,9 +330,13 @@ def evaluate(
     counts = run.jepa.coverage.view(run.config.grid_size, -1).cpu().numpy()
     np.save(folder / "coverage.npy", counts)
     fit_seconds = run.fit_baseline(folder)
+    if run.student is not None:
+        run.calibrate(folder)
     timing = run.benchmark()
     timing["K-Means"]["fit_seconds"] = fit_seconds
     timing["JEPA"]["fit_seconds"] = None
+    for name in set(run.methods) & set(PHASE2):
+        timing[name]["fit_seconds"] = run.student_seconds
     _json(folder / "timing.json", timing)
 
     test = test_dataset(run.config, data_dir, run.train_paths + run.val_paths)

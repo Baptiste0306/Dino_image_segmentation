@@ -4,7 +4,7 @@ import numpy as np
 from sklearn.metrics import auc, average_precision_score, precision_recall_curve, roc_auc_score, roc_curve
 from tqdm.auto import tqdm
 
-from src.evaluation.scores import METHODS, SavedScores
+from src.evaluation.scores import SavedScores
 
 
 def patch_statistics(grids: np.ndarray, covered: np.ndarray) -> dict[str, np.ndarray]:
@@ -34,10 +34,11 @@ def patch_summary(grids: list[dict[str, np.ndarray]], coverage: np.ndarray) -> d
     """Compare methods on the same test cohort. Old archives have no patch scores."""
     if not any(grids):
         return {}
-    if any(set(item) != set(METHODS) for item in grids):
+    methods = list(grids[0])
+    if any(set(item) != set(methods) for item in grids):
         raise ValueError("Incomplete patch grids across test slices")
     summary = {}
-    for method in METHODS:
+    for method in methods:
         covered = coverage > 0 if method == "JEPA" else np.ones_like(coverage, dtype=bool)
         values = np.stack([item[method] for item in grids])
         for key, grid in patch_statistics(values, covered).items():

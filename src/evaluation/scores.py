@@ -5,6 +5,9 @@ from pathlib import Path
 import numpy as np
 
 METHODS = ("K-Means", "JEPA")
+# Added when a phase 2 student exists in the experiment.
+COMBINED = "JEPA + Distillation"
+PHASE2 = ("Distillation", COMBINED)
 
 
 @dataclass
@@ -54,4 +57,4 @@ class SavedScores:
 
 def _read_grids(data: np.lib.npyio.NpzFile) -> dict[str, np.ndarray]:
     """Archives predating patch export return an empty dictionary."""
-    return {name: data[f"grid_{name}"] for name in METHODS if f"grid_{name}" in data.files}
+    return {name[5:]: data[name] for name in data.files if name.startswith("grid_")}

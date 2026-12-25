@@ -182,7 +182,8 @@ def test_global_test_scaling(tmp_path: Path) -> None:
         for method in raw[0]:
             np.save(tmp_path / f"{split}_{method}.npy", [-1000., 1000.])
     # Each batch already contains its synthetic model output.
-    run = SimpleNamespace(settings=SimpleNamespace(batch_size=1), maps=lambda batch: batch)
+    run = SimpleNamespace(settings=SimpleNamespace(batch_size=1), maps=lambda batch: batch,
+                          methods=("K-Means", "JEPA"))
     _save_scores(run, test, tmp_path)
     saved = SavedScores(tmp_path)
     assert saved.limits == {"K-Means": {"min": 2, "max": 10}, "JEPA": {"min": 100, "max": 140}}

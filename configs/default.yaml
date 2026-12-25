@@ -78,3 +78,24 @@ evaluation:
     exclude_background: false
   num_visualizations: 10
   image_score: max  # max (paper on BraTS) or mean (paper on RSNA, CAMELYON16)
+
+# Phase 2 (distillation): train with src.training.distill, evaluated automatically if present.
+distillation:
+  embed_dim: 384
+  depth: 6
+  num_heads: 6
+  mlp_ratio: 4
+  init_std: 0.02
+  batch_size: 64
+  num_epochs: 40
+  learning_rate:
+    start: 0.00005
+    peak: 0.0003
+    final: 0.000001
+    warmup_epochs: 4
+    scheduler: cosine
+  weight_decay:
+    start: 0.04
+    final: 0.04
+    scheduler: cosine
+  weight: 0.5  # 0.5 JEPA + 0.5 distillation after calibration on normal validation slices

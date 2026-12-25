@@ -99,6 +99,37 @@ class Training(Settings):
         return self
 
 
+class Distillation(Settings):
+    """Phase 2: a ViT student trained from scratch to copy the frozen DINOv3 on normal images."""
+
+    embed_dim: PositiveInt
+    depth: PositiveInt
+    num_heads: PositiveInt
+    mlp_ratio: PositiveFloat
+    init_std: PositiveFloat
+    batch_size: PositiveInt
+    num_epochs: PositiveInt
+    learning_rate: LearningRate
+    weight_decay: WeightDecay
+    # Weight of the distillation map in the combination; JEPA receives 1 - weight.
+    weight: float = Field(ge=0, le=1)
+
+    @model_validator(mode="after")
+    def check_student(self) -> Self:
+        """Same constraints as the predictor and the training schedule."""
+        if self.embed_dim % 4 or self.embed_dim % self.num_heads:
+            raise ValueError("Student embed_dim must be divisible by 4 and num_heads")
+        if self.learning_rate.warmup_epochs >= self.num_epochs:
+            raise ValueError("warmup_epochs must be smaller than num_epochs")
+        return self
+
+
+def _default_distillation() -> Distillation:
+    """Supply phase 2 settings to experiments trained before phase 2 existed."""
+    data = yaml.safe_load(DEFAULT_PATH.read_text(encoding="utf-8"))["distillation"]
+    return Distillation.model_validate(data)
+
+
 class KMeansSettings(Settings):
     n_clusters: PositiveInt
     batch_size: PositiveInt
@@ -169,6 +200,7 @@ class Config(Settings):
     predictor: Predictor
     training: Training
     evaluation: Evaluation = Field(default_factory=_default_evaluation)
+    distillation: Distillation = Field(default_factory=_default_distillation)
 
     @property
     def grid_size(self) -> int:
