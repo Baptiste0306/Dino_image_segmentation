@@ -45,6 +45,12 @@ class SavedScores:
         with np.load(path, allow_pickle=False) as data:
             return _read_grids(data)
 
+    def roi_scores(self, index: int, name: str) -> np.ndarray:
+        """Read one method's map inside the ROI, without the other arrays."""
+        path = self.folder / "anomaly_maps" / self.records[index]["file"]
+        with np.load(path, allow_pickle=False) as data:
+            return data[name][data["roi"]]
+
     def __getitem__(self, index: int) -> SavedSlice:
         record = self.records[index]
         with np.load(self.folder / "anomaly_maps" / record["file"], allow_pickle=False) as data:

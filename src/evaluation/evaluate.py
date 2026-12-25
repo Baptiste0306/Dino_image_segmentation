@@ -265,26 +265,22 @@ def _report(source: Path, folder: Path, image_score: str | None = None) -> dict:
     labels = np.array([record["label"] for record in saved.records])
     # Methods saved with this evaluation: K-Means and JEPA, plus phase 2 if a student existed.
     methods = list(saved.limits)
-    scores = {name: [] for name in methods}
     truth, rows, grids = [], [], []
-    for item in tqdm(saved, desc="Read test scores"):
+    for item in tqdm(saved, desc="Read test masks"):
         grids.append(item.grids)
         truth.append(item.mask[item.roi])
-        for name in methods:
-            values = item.maps[name][item.roi]
-            scores[name].append(values)
-            rows.append({"slice": item.name, "label": item.label, "method": name,
-                         "image_score": float(reduce(values))})
-    _csv(folder / "per_image_metrics.csv", rows)
 
     actual = np.concatenate(truth)
     del truth
     # Image-level datasets (LAG) have no annotated pixel: skip pixel metrics and plots.
     pixel_level = bool(actual.any())
     results, curves, histograms = {}, {}, {}
+    # One method at a time: all test pixels of every method do not fit in Colab's RAM.
     for name in methods:
-        arrays = scores.pop(name)
+        arrays = [saved.roi_scores(i, name) for i in tqdm(range(len(saved)), desc=name)]
         image_scores = np.array([reduce(a) for a in arrays])
+        rows += [{"slice": record["name"], "label": record["label"], "method": name,
+                  "image_score": float(score)} for record, score in zip(saved.records, image_scores)]
         values = np.concatenate(arrays) if pixel_level else None
         del arrays
         image_scores = normalize(image_scores, saved.limits[name])
@@ -297,6 +293,7 @@ def _report(source: Path, folder: Path, image_score: str | None = None) -> dict:
         results[name] = {**metrics, **timing[name]}
         del values
 
+    _csv(folder / "per_image_metrics.csv", rows)
     _json(folder / "metrics.json", results)
     _csv(folder / "benchmark.csv", [{"method": key, **metrics} for key, metrics in results.items()])
     if pixel_level:
@@ -318,8 +315,12 @@ def evaluate(
     """Fit K-Means on train and compare continuous scores on test."""
     experiment = Path(experiment_dir)
     folder = Path(output_dir) if output_dir else experiment / "evaluation"
-    if (folder / "scores_manifest.json").exists() or (folder / "metrics.json").exists():
+    if (folder / "metrics.json").exists():
         raise FileExistsError("Use a new output directory or evaluate_saved() for a CPU replay")
+    if (folder / "scores_manifest.json").exists():
+        # Inference finished but the report was interrupted: finish it without the models.
+        print("Saved test scores found: building the report only")
+        return _report(folder, folder)
     figures = folder / "figures"
     figures.mkdir(parents=True, exist_ok=True)
     run = Comparison(experiment, Path(data_dir), checkpoint, settings)

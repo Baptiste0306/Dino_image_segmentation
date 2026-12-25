@@ -135,3 +135,14 @@ def test_distill_and_evaluate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         assert len(stats.files) == 9
     assert evaluate_saved(output, tmp_path / "replay") == results
     assert set(evaluate_saved(output, tmp_path / "mean", image_score="mean")) == PHASE2
+
+
+def test_interrupted_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """If the session dies after inference, evaluate() only rebuilds the report."""
+    test_distill_and_evaluate(tmp_path, monkeypatch)
+    output = tmp_path / "experiment" / "phase2"
+    expected = json.loads((output / "metrics.json").read_text())
+    (output / "metrics.json").unlink()
+    monkeypatch.setattr("src.evaluation.evaluate.Comparison", None)  # no model may be loaded
+    results = evaluate(tmp_path / "experiment", tmp_path / "data", output_dir=output)
+    assert results == expected
