@@ -8,7 +8,9 @@ from torch import Tensor
 from torch.utils.data import Dataset
 
 from src.config import Config
-from src.data.dataset import bmad_groups, build_dataloaders, describe, image_paths, patient_id
+from src.data.dataset import (
+    JSON_DATASETS, bmad_groups, build_dataloaders, describe, image_paths, json_groups, patient_id,
+)
 from src.data.transforms import crop_box, drop_alpha, make_transforms
 from src.training.train import _split_digest
 
@@ -98,6 +100,15 @@ def test_dataset(
                 if path.name not in names:
                     raise FileNotFoundError(folder / path.name)
                 annotations[path] = folder / path.name
+    elif dataset in JSON_DATASETS:
+        # Image-level labels only: every image gets an empty mask.
+        groups = json_groups(Path(data_dir), "test")
+        normal, tumor = groups["0"], groups["1"]
+        describe(normal, dataset, "test/0")
+        describe(tumor, dataset, "test/1")
+        if {p.name for p in normal_pool or []} & {p.name for p in normal + tumor}:
+            raise ValueError("Test image overlaps the training/validation pool")
+        annotations = {}
     else:
         normal, tumor = image_paths(root / "normal"), image_paths(root / "tumor")
         patients = describe(normal, dataset, "test/normal") | describe(tumor, dataset, "test/tumor")

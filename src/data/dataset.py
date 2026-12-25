@@ -1,3 +1,4 @@
+import json
 import re
 import warnings
 from collections import defaultdict
@@ -34,11 +35,17 @@ class BraTSDataset(Dataset):
             return self.transform(image)
 
 
+# MedIAnomaly datasets shipped as images/ plus data.json, with image-level labels only.
+JSON_DATASETS = ("lag", "vincxr")
+
 def patient_id(path: Path, dataset: str) -> str | None:
     """Keep BMAD patient prefixes intact and preserve MedIAnomaly grouping."""
     if dataset == "bmad":
         match = re.fullmatch(r"(\d+)_\d+", path.stem)
         return match[1] if match else None
+    if dataset in JSON_DATASETS:
+        # LAG and VinCXR file names carry no patient identifier.
+        return None
     match = re.search(
         r"(?:^|[_-])(?:brats2021[_-]|brats(?!2021)[_-]?|patient[_-]?|case[_-]?)(\d+)(?:[_-]|$)",
         path.stem, re.IGNORECASE,
@@ -74,13 +81,29 @@ def bmad_groups(root: Path, split: str) -> tuple[list[Path], list[Path]]:
     return image_paths(folder / "good" / "img"), image_paths(folder / "Ungood" / "img")
 
 
-def _split(folder: Path, ratio: float, seed: int) -> tuple[list[Path], list[Path]]:
-    """Shuffle MedIAnomaly patient groups, falling back to slices for unknown IDs."""
-    paths = image_paths(folder)
+def json_groups(root: Path, split: str) -> dict[str, list[Path]]:
+    """Read a MedIAnomaly data.json (LAG, VinCXR): "0" lists normal and "1" abnormal images."""
+    with (root / "data.json").open(encoding="utf-8") as file:
+        groups = json.load(file)[split]
+    if set(groups) != ({"0"} if split == "train" else {"0", "1"}):
+        raise ValueError(f"Unexpected classes in {split}: {sorted(groups)}")
+    result = {label: [root / "images" / name for name in names] for label, names in groups.items()}
+    for paths in result.values():
+        missing = [path for path in paths if not path.is_file()]
+        if missing:
+            raise FileNotFoundError(missing[0])
+    return result
+
+
+def _split(
+    source: Path | list[Path], ratio: float, seed: int, dataset: str = "medianomaly"
+) -> tuple[list[Path], list[Path]]:
+    """Shuffle patient groups, falling back to slices for unknown IDs."""
+    paths = image_paths(source) if isinstance(source, Path) else sorted(source)
     groups = defaultdict(list)
     unknown = 0
     for path in paths:
-        patient = patient_id(path, "medianomaly")
+        patient = patient_id(path, dataset)
         if patient is None:
             unknown += 1
         groups[patient if patient is not None else path].append(path)
@@ -90,7 +113,7 @@ def _split(folder: Path, ratio: float, seed: int) -> tuple[list[Path], list[Path
             "patient separation cannot be guaranteed.", stacklevel=2,
         )
     if len(groups) < 2:
-        raise ValueError(f"Need at least two independent groups of images in {folder}")
+        raise ValueError(f"Need at least two independent groups of images in {source}")
 
     keys = list(groups)
     Random(seed).shuffle(keys)
@@ -119,6 +142,11 @@ def build_dataloaders(config: Config, data_dir: str | Path) -> tuple[DataLoader,
         describe(train, dataset, "train/good")
         describe(val, dataset, "valid/good")
         describe(abnormal, dataset, "valid/Ungood (excluded)")
+    elif dataset in JSON_DATASETS:
+        # No official validation split: hold out normal training images only.
+        train, val = _split(json_groups(root, "train")["0"], cfg.validation_ratio, cfg.seed, dataset)
+        describe(train, dataset, "train/0")
+        describe(val, dataset, "valid/0 (held out from train)")
     else:
         train, val = _split(root / "train", cfg.validation_ratio, cfg.seed)
         describe(train, dataset, "train/normal")

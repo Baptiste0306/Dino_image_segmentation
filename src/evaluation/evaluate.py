@@ -179,17 +179,26 @@ def _save_scores(run: Comparison, test: EvaluationDataset, folder: Path) -> None
     _json(folder / "scores_manifest.json", records)
 
 
-def evaluate_saved(source: str | Path, output_dir: str | Path) -> dict:
-    """Rebuild the comparison on CPU in a separate directory, with no inference."""
+def evaluate_saved(
+    source: str | Path, output_dir: str | Path, image_score: str | None = None
+) -> dict:
+    """Rebuild the comparison on CPU in a separate directory, with no inference.
+
+    image_score ("max" or "mean") replaces the saved choice, e.g. to replay with the mean.
+    """
     source, folder = Path(source), Path(output_dir)
     folder.mkdir(parents=True, exist_ok=False)
-    return _report(source, folder)
+    return _report(source, folder, image_score)
 
 
-def _report(source: Path, folder: Path) -> dict:
-    """Pool ROI pixels and use one maximum per slice, with test-wide scaling."""
+def _report(source: Path, folder: Path, image_score: str | None = None) -> dict:
+    """Pool ROI pixels and reduce each map to one image score, with test-wide scaling."""
     saved = SavedScores(source)
     settings = load_config(source / "evaluation_config.yaml").evaluation
+    if image_score is not None:
+        settings.image_score = image_score
+    reduce = np.max if settings.image_score == "max" else np.mean
+    _json(folder / "image_score.json", {"image_score": settings.image_score})
     timing = json.loads((source / "timing.json").read_text(encoding="utf-8"))
     figures = folder / "figures"
     figures.mkdir(exist_ok=True)
@@ -206,27 +215,33 @@ def _report(source: Path, folder: Path) -> dict:
             values = item.maps[name][item.roi]
             scores[name].append(values)
             rows.append({"slice": item.name, "label": item.label, "method": name,
-                         "image_score": float(values.max())})
+                         "image_score": float(reduce(values))})
     _csv(folder / "per_image_metrics.csv", rows)
 
     actual = np.concatenate(truth)
     del truth
+    # Image-level datasets (LAG) have no annotated pixel: skip pixel metrics and plots.
+    pixel_level = bool(actual.any())
     results, curves, histograms = {}, {}, {}
     for name in METHODS:
         arrays = scores.pop(name)
-        maxima = np.array([a.max() for a in arrays])
-        values = np.concatenate(arrays)
+        image_scores = np.array([reduce(a) for a in arrays])
+        values = np.concatenate(arrays) if pixel_level else None
         del arrays
-        values = normalize(values, saved.limits[name])
-        maxima = normalize(maxima, saved.limits[name])
-        metrics, curves[name] = ranking(actual, values, labels, maxima)
-        histograms[name] = distribution(actual, values)
+        image_scores = normalize(image_scores, saved.limits[name])
+        if pixel_level:
+            values = normalize(values, saved.limits[name])
+            metrics, curves[name] = ranking(actual, values, labels, image_scores)
+            histograms[name] = distribution(actual, values)
+        else:
+            metrics, curves[name] = ranking(None, None, labels, image_scores)
         results[name] = {**metrics, **timing[name]}
         del values
 
     _json(folder / "metrics.json", results)
     _csv(folder / "benchmark.csv", [{"method": key, **metrics} for key, metrics in results.items()])
-    plot_results(figures, curves, histograms)
+    if pixel_level:
+        plot_results(figures, curves, histograms)
     stats = patch_summary(grids, coverage)
     if stats:
         np.savez(folder / "patch_statistics.npz", **stats)

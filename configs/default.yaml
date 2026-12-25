@@ -77,3 +77,4 @@ evaluation:
     gaussian_sigma: 4.0
     exclude_background: false
   num_visualizations: 10
+  image_score: max  # max (paper on BraTS) or mean (paper on RSNA, CAMELYON16)

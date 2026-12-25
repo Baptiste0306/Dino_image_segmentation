@@ -373,3 +373,75 @@ def test_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     Image.new("L", (40, 40), 100).save(tmp_path / "train/patient_9_flair.png")
     with pytest.raises(ValueError, match="split differs"):
         evaluate(tmp_path, tmp_path, output_dir=tmp_path / "other")
+
+
+def test_image_only_metrics() -> None:
+    """Without masks, pixel metrics are absent instead of meaningless."""
+    metrics, curves = ranking(None, None, np.array([0, 1, 0, 1]), np.array([0., .6, .7, .9]))
+    assert metrics["pixel_auroc"] is None and metrics["pixel_ap"] is None
+    assert metrics["image_auroc"] == 0.75 and curves == {}
+
+
+def test_lag_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """LAG has image labels only: image metrics, no pixel metric or pixel figure."""
+    data = load_config().model_dump()
+    data["data"].update(dataset="lag", crop_size=64)
+    data["mask"].update(patch_size=8, num_pred_masks=2)
+    data["predictor"].update(embed_dim=32, num_heads=4)
+    data["training"].update(num_workers=0, validation_ratio=0.25)
+    data["evaluation"].update(batch_size=2, num_visualizations=2)
+    data["evaluation"]["kmeans"].update(n_clusters=3, batch_size=64, max_iter=3)
+    data["evaluation"]["jepa"].update(num_masks=6)
+    cfg = Config.model_validate(data)
+
+    root = tmp_path / "LAG"
+    (root / "images").mkdir(parents=True)
+    rng = np.random.default_rng(0)
+    names = {"train": [f"{i:04d}.jpg" for i in range(4)], "0": ["0010.jpg", "0011.jpg"],
+             "1": ["0012.jpg", "0013.jpg"]}
+    for name in sum(names.values(), []):
+        array = rng.integers(10, 200, (50, 50, 3), dtype=np.uint8)
+        array[:3] = 0
+        Image.fromarray(array).save(root / "images" / name)
+    lists = {"train": {"0": names["train"]}, "test": {"0": names["0"], "1": names["1"]}}
+    (root / "data.json").write_text(json.dumps(lists), encoding="utf-8")
+
+    model = DINOv3ViTModel(DINOv3ViTConfig(
+        image_size=64, patch_size=8, hidden_size=24, intermediate_size=48,
+        num_register_tokens=4, num_hidden_layers=1, num_attention_heads=3,
+    ))
+    monkeypatch.setattr("src.training.train.AutoModel.from_pretrained", lambda name: model)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    _, predictor = build_models(cfg)
+    experiment = tmp_path / "experiment"
+    experiment.mkdir()
+    (experiment / "config.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
+    with pytest.warns(UserWarning, match="patient separation"):
+        digest = _split_digest(*build_dataloaders(cfg, root))
+    torch.save({"config": cfg.model_dump(), "backbone": cfg.encoder.model_name,
+                "split_digest": digest, "predictor": predictor.state_dict()},
+               experiment / "best_checkpoint.pt")
+
+    with pytest.warns(UserWarning, match="patient separation"):
+        results = evaluate(experiment, root)
+    output = experiment / "evaluation"
+    assert set(results) == {"JEPA", "K-Means"}
+    for metrics in results.values():
+        assert metrics["pixel_auroc"] is None and metrics["pixel_ap"] is None
+        assert 0 <= metrics["image_auroc"] <= 1
+    assert {p.stem for p in (output / "figures").glob("*.png")} == {
+        "mask_coverage", "qualitative_comparison", "patch_statistics",
+    }
+    assert [r["label"] for r in SavedScores(output).records] == [0, 0, 1, 1]
+    assert evaluate_saved(output, tmp_path / "replay") == results
+
+    # The paper scores RSNA images with the map mean: replay on CPU without inference.
+    mean = evaluate_saved(output, tmp_path / "mean", image_score="mean")
+    assert json.loads((tmp_path / "mean" / "image_score.json").read_text()) == {"image_score": "mean"}
+    saved = SavedScores(output)
+    rows = (tmp_path / "mean" / "per_image_metrics.csv").read_text().splitlines()[1:]
+    first = float(rows[0].split(",")[-1])
+    name = rows[0].split(",")[2]
+    assert first == pytest.approx(float(saved[0].maps[name][saved[0].roi].mean()))
+    assert all(m["pixel_auroc"] is None for m in mean.values())
+

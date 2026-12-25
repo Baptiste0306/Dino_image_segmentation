@@ -67,9 +67,21 @@ def _plot_points(x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 
 def ranking(
-    truth: np.ndarray, scores: np.ndarray, labels: np.ndarray, maxima: np.ndarray
-) -> tuple[dict[str, float], dict[str, tuple[np.ndarray, np.ndarray]]]:
-    """Rank ROI pixels and slice maxima before thinning the plotted curves."""
+    truth: np.ndarray | None, scores: np.ndarray | None, labels: np.ndarray, maxima: np.ndarray
+) -> tuple[dict[str, float | None], dict[str, tuple[np.ndarray, np.ndarray]]]:
+    """Rank ROI pixels and slice maxima before thinning the plotted curves.
+
+    Without pixel annotations (truth is None, e.g. LAG), only image metrics are computed.
+    """
+    if truth is None:
+        if len(np.unique(labels)) != 2:
+            raise ValueError("Ranking requires both classes at image level")
+        return {
+            "pixel_auroc": None,
+            "image_auroc": float(roc_auc_score(labels, maxima)),
+            "pixel_ap": None,
+            "image_ap": float(average_precision_score(labels, maxima)),
+        }, {}
     if not truth.any() or truth.all() or len(np.unique(labels)) != 2:
         raise ValueError("Ranking requires both classes at pixel and image level")
     if not np.isfinite(scores).all():

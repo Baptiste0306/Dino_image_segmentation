@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -125,3 +126,45 @@ def test_bmad_rgba(bmad: Path) -> None:
     assert torch.equal(sample.image, dataset.transform(rgb))
     assert foreground(sample.original, True).sum() == 140
     assert sample.mask.sum() == 1 and sample.mask[9, 8]
+
+
+@pytest.fixture(params=["lag", "vincxr"])
+def lag(request: pytest.FixtureRequest, tmp_path: Path) -> Path:
+    """MedIAnomaly JSON layout: images/ plus data.json with image-level labels.
+
+    LAG ships RGB JPEG fundus photos, VinCXR grayscale PNG chest X-rays.
+    """
+    root = tmp_path / request.param
+    (root / "images").mkdir(parents=True)
+    suffix, mode, color = (".jpg", "RGB", (180, 90, 50)) if request.param == "lag" else (".png", "L", 120)
+    lists = {"train": [f"{i:04d}{suffix}" for i in range(10)], "0": [f"0100{suffix}", f"0101{suffix}"],
+             "1": [f"0105{suffix}", f"0111{suffix}"]}
+    for name in sum(lists.values(), []):
+        Image.new(mode, (40, 40), color).save(root / "images" / name)
+    data = {"train": {"0": lists["train"]}, "test": {"0": lists["0"], "1": lists["1"]}}
+    (root / "data.json").write_text(json.dumps(data), encoding="utf-8")
+    return root
+
+
+def test_lag_splits(lag: Path) -> None:
+    """Validation is held out from train["0"], reproducibly; test has empty masks."""
+    config = load_config()
+    config.data.dataset = lag.name
+    config.training.num_workers = 0
+    suffix = ".jpg" if lag.name == "lag" else ".png"
+    with pytest.warns(UserWarning, match="patient separation"):
+        train, val = build_dataloaders(config, lag)
+    assert len(train.dataset) == 9 and len(val.dataset) == 1
+    assert {p.name for p in train.dataset.paths + val.dataset.paths} == {f"{i:04d}{suffix}" for i in range(10)}
+    with pytest.warns(UserWarning, match="patient separation"):
+        assert build_dataloaders(config, lag)[0].dataset.paths == train.dataset.paths
+    test = read_test(config, lag, train.dataset.paths + val.dataset.paths)
+    assert [sample.label for sample in test] == [0, 0, 1, 1]
+    assert not any(sample.mask.any() for sample in test)
+    with pytest.raises(ValueError, match="overlaps"):
+        read_test(config, lag, [lag / "images" / f"0105{suffix}"])
+    data = json.loads((lag / "data.json").read_text())
+    data["test"]["1"].append("missing.jpg")
+    (lag / "data.json").write_text(json.dumps(data))
+    with pytest.raises(FileNotFoundError, match="missing.jpg"):
+        read_test(config, lag)

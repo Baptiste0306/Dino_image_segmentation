@@ -16,7 +16,7 @@ class Settings(BaseModel):
 
 
 class Data(Settings):
-    dataset: Literal["bmad", "medianomaly"] = "medianomaly"
+    dataset: Literal["bmad", "medianomaly", "lag", "vincxr"] = "medianomaly"
     crop_size: PositiveInt
     crop_scale: Range
     count_border_pixels: NonNegativeInt
@@ -138,6 +138,8 @@ class Evaluation(Settings):
     jepa: JEPASettings
     postprocessing: Postprocessing
     num_visualizations: PositiveInt
+    # Image score from its anomaly map. The paper uses max on BraTS, mean on RSNA and CAMELYON16.
+    image_score: Literal["max", "mean"] = "max"
 
     @model_validator(mode="before")
     @classmethod
